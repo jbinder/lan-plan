@@ -394,3 +394,27 @@ def test_old_database_gets_the_details_columns(tmp_path):
     conn = db.connect(str(path))
     columns = {row["name"] for row in conn.execute("PRAGMA table_info(games)")}
     assert {"genres", "modes", "image_url", "max_players"} <= columns
+
+
+def test_resolve_gog_link_by_searching_the_name(monkeypatch):
+    import asyncio
+
+    search = stores.StoreSearch()
+    gog = stores.StoreHit("GOG", "Quake", "https://www.gog.com/en/game/quake_the_offering", genres="Shooter")
+    searched = []
+
+    async def fake_search(term):
+        searched.append(term)
+        search._remember(gog)
+        return [gog]
+
+    monkeypatch.setattr(search, "search", fake_search)
+
+    async def run():
+        assert await search.resolve(gog.url) is None  # no name, nothing to search for
+        assert await search.resolve(gog.url, "Quake") == gog
+        assert await search.resolve(gog.url, "Quake") == gog  # remembered now
+        assert await search.resolve("https://evil.example/quake", "Quake") is None
+
+    asyncio.run(run())
+    assert searched == ["Quake"]

@@ -216,17 +216,19 @@ class StoreSearch:
             self._cache[key] = (time.monotonic(), hits)
         return hits
 
-    async def resolve(self, url: str) -> StoreHit | None:
+    async def resolve(self, url: str, name: str | None = None) -> StoreHit | None:
         """The game behind a store link, with genres, modes and image where known.
 
-        GOG games come from a recent search, which already has the details;
-        Steam games are looked up by their app id.
+        Steam games are looked up by their app id. GOG has no lookup by link, so
+        GOG games come from a recent search, or from searching for `name`.
         """
         url = url.strip()
         if url in self._detailed:
             return self._detailed[url]
         app_id = steam_app_id(url)
         if app_id is None:
+            if url not in self._offered and name and url.startswith(GOG_PREFIX):
+                await self.search(name)
             return self._offered.get(url)
         hit = parse_steam_details(
             await self._get(

@@ -254,7 +254,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         return text.strip().casefold().startswith(("http://", "https://"))
 
     async def lookup(
-        game: str | None, link: str | None, players: int | None = None
+        game: str | None, link: str | None, players: int | None = None, name: str | None = None
     ) -> tuple[str | None, service.Details]:
         """The game's name and details, using Steam/GOG where a store link is involved.
 
@@ -271,7 +271,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 )
             game = hit.title
         elif link and bot.stores is not None:
-            hit = await bot.stores.resolve(link)  # None for other sites, which is fine
+            hit = await bot.stores.resolve(link, name)  # None for other sites, which is fine
         details = service.Details(link=link or (hit.url if hit else None), max_players=players)
         if hit is not None:
             details = service.Details(
@@ -378,6 +378,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         players=PLAYERS_HELP,
         remove_link="Remove the game's link",
         remove_players="Remove the number of players",
+        refresh="Fill in genre, modes and image again from the game's Steam/GOG link",
     )
     async def game_edit(
         interaction: discord.Interaction,
@@ -387,10 +388,21 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         players: Players | None = None,
         remove_link: bool = False,
         remove_players: bool = False,
+        refresh: bool = False,
     ) -> None:
         session = session_of(interaction)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
-        _, details = await lookup(None, link, players)
+        current = service.find_game(conn, session, game)
+        if refresh and not link:
+            link = current.link if current else None
+            if not link:
+                raise UserError("This game has no Steam or GOG link to look up. Give one under `link`.")
+        _, details = await lookup(None, link, players, current.name if current else None)
+        if refresh and not (details.genres or details.modes or details.image_url):
+            raise UserError(
+                "I couldn't get details from that link. Only Steam and GOG links work, and the stores "
+                "may be unreachable right now; try again later."
+            )
         changed = service.edit_game(
             conn, session, game, interaction.user.id, is_admin(interaction),
             new_name=name, details=details, remove_link=remove_link, remove_players=remove_players,

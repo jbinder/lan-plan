@@ -9,7 +9,9 @@ from __future__ import annotations
 import hashlib
 import logging
 import os
+import re
 from pathlib import Path
+from urllib.parse import urlsplit
 
 import aiohttp
 
@@ -31,6 +33,25 @@ def kind_of(data: bytes) -> str | None:
     if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
         return ".webp"
     return None
+
+
+STEAM_HEADER = re.compile(r"(https://[a-z0-9.-]+\.steamstatic\.com/[^?#]*)/header\.jpg")
+GOG_CARD = re.compile(r"(https://images\.gog-statics\.com/[0-9a-f]{64})_product_tile_extended_432x243\.jpg")
+
+
+def larger_versions(url: str) -> list[str]:
+    """Bigger versions of a store image that still show the game's title, best first.
+
+    Clicking an image in Discord opens it at its own size, so a bigger file gives
+    a big picture on click. Not every game has every version; missing ones are skipped.
+    """
+    steam = STEAM_HEADER.match(url)
+    if steam and urlsplit(url).path.endswith("/header.jpg"):
+        return [f"{steam.group(1)}/header_2x.jpg", f"{steam.group(1)}/capsule_616x353.jpg"]
+    gog = GOG_CARD.fullmatch(url)
+    if gog:
+        return [f"{gog.group(1)}_1600.jpg"]
+    return []
 
 
 def file_stem(url: str) -> str:
@@ -57,15 +78,22 @@ class ImageCache:
         return None
 
     async def fetch(self, url: str | None) -> Path | None:
-        """The image on disk, downloading it first if needed. None if that isn't possible."""
+        """The image on disk, downloading it first if needed. None if that isn't possible.
+
+        The largest available version is saved, under the name of `url`.
+        """
         url = clean_image_url(url)
         if url is None:
             return None
         path = self.cached(url)
         if path is not None:
             return path
-        data = await self._download(url)
-        suffix = kind_of(data) if data else None
+        data, suffix = None, None
+        for candidate in [*larger_versions(url), url]:
+            data = await self._download(candidate)
+            suffix = kind_of(data) if data else None
+            if suffix is not None:
+                break
         if suffix is None:
             return None
         self.directory.mkdir(parents=True, exist_ok=True)

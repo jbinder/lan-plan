@@ -5,7 +5,7 @@ from lanbot import images
 JPEG = b"\xff\xd8\xff\xe0" + b"\x00" * 100
 PNG = b"\x89PNG\r\n\x1a\n" + b"\x00" * 100
 WEBP = b"RIFF\x00\x00\x00\x00WEBP" + b"\x00" * 100
-URL = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1/header.jpg"
+URL = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/1/capsule_231x87.jpg"  # no larger versions
 
 
 def test_kind_of():
@@ -54,3 +54,30 @@ def test_fetch_refuses_what_isnt_an_image(tmp_path, monkeypatch):
 def test_failed_download_gives_none(tmp_path, monkeypatch):
     cache, _ = make_cache(tmp_path, monkeypatch, None)
     assert asyncio.run(cache.fetch(URL)) is None
+
+
+STEAM_HEADER = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/517710/header.jpg?t=1"
+GOG_CARD = "https://images.gog-statics.com/" + "a" * 64 + "_product_tile_extended_432x243.jpg"
+
+
+def test_larger_versions():
+    base = "https://shared.akamai.steamstatic.com/store_item_assets/steam/apps/517710"
+    assert images.larger_versions(STEAM_HEADER) == [f"{base}/header_2x.jpg", f"{base}/capsule_616x353.jpg"]
+    assert images.larger_versions(GOG_CARD) == ["https://images.gog-statics.com/" + "a" * 64 + "_1600.jpg"]
+    assert images.larger_versions("https://cdn.akamai.steamstatic.com/steam/apps/1/capsule_231x87.jpg") == []
+    assert images.larger_versions("https://evil.example/apps/1/header.jpg") == []
+
+
+def test_fetch_prefers_the_largest_version_that_exists(tmp_path, monkeypatch):
+    cache = images.ImageCache(tmp_path / "images")
+    asked = []
+    available = {images.larger_versions(STEAM_HEADER)[1]: PNG, STEAM_HEADER: JPEG}
+
+    async def fake_download(url):
+        asked.append(url)
+        return available.get(url)  # header_2x is missing for this game
+
+    monkeypatch.setattr(cache, "_download", fake_download)
+    path = asyncio.run(cache.fetch(STEAM_HEADER))
+    assert path.read_bytes() == PNG and path == cache.cached(STEAM_HEADER)
+    assert asked == images.larger_versions(STEAM_HEADER)  # stopped at the first one found
