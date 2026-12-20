@@ -1,0 +1,479 @@
+"""Slash commands."""
+
+from __future__ import annotations
+
+import time
+from datetime import datetime, timedelta, timezone
+
+import discord
+from discord import app_commands
+
+from . import render, service
+from .service import Phase, UserError
+from .timeparse import parse_end, parse_start
+
+LINK_HELP = "Where to get it: pick a Steam/GOG match or paste any link."
+
+# Module level: discord.py resolves command annotations in the module's globals.
+SlotMinutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, 1440]
+
+
+def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a cycle
+    conn = bot.conn
+    config = bot.config
+
+    def is_admin(interaction: discord.Interaction) -> bool:
+        member = interaction.user
+        if not isinstance(member, discord.Member):
+            return False
+        if member.guild_permissions.manage_guild:
+            return True
+        return bool(config.admin_role and any(r.name == config.admin_role for r in member.roles))
+
+    def require_admin(interaction: discord.Interaction) -> None:
+        if not isinstance(interaction.user, discord.Member):
+            raise UserError("This only works in a server.")
+        if is_admin(interaction):
+            return
+        role_hint = f" or the **{config.admin_role}** role" if config.admin_role else ""
+        raise UserError(f"Only admins can do this (Manage Server permission{role_hint}).")
+
+    def session_of(interaction: discord.Interaction) -> service.Session:
+        return service.require_open_session(conn, interaction.guild_id)
+
+    async def post(session: service.Session, **kwargs) -> discord.Message:  # noqa: ANN003
+        channel = await bot.channel_for(session)
+        if channel is None:
+            raise UserError(f"I can't post in <#{session.channel_id}>. Check my permissions.")
+        try:
+            return await channel.send(**kwargs)
+        except discord.Forbidden as exc:
+            raise UserError(f"I can't post in <#{session.channel_id}>. Check my permissions.") from exc
+
+    # --- /lan -------------------------------------------------------------
+
+    lan = app_commands.Group(name="lan", description="Manage LAN sessions", guild_only=True)
+
+    def parse_range(start: str, end: str | None, minutes: int) -> tuple[int, int]:
+        """Start and end as unix times; without an end, the box lasts `minutes`."""
+        starts = parse_start(start, config.timezone, datetime.now(timezone.utc))
+        ends = parse_end(end, starts) if end else starts + timedelta(minutes=minutes)
+        return int(starts.timestamp()), int(ends.timestamp())
+
+    def parse_outline(
+        session: service.Session | None,
+        suggestions_end: str | None,
+        lan_start: str | None,
+        lan_end: str | None,
+    ) -> dict[str, int]:
+        """Unix times for the outline values given. A short end like `24:00`
+        counts from the LAN's start (the one given, or the one already set)."""
+        now = datetime.now(timezone.utc)
+        values: dict[str, int] = {}
+        if suggestions_end:
+            values["suggestions_end"] = int(parse_start(suggestions_end, config.timezone, now).timestamp())
+        start_dt = None
+        if lan_start:
+            start_dt = parse_start(lan_start, config.timezone, now)
+            values["lan_start"] = int(start_dt.timestamp())
+        elif session and session.lan_start:
+            start_dt = datetime.fromtimestamp(session.lan_start, config.timezone)
+        if lan_end:
+            end_dt = parse_end(lan_end, start_dt) if start_dt else parse_start(lan_end, config.timezone, now)
+            values["lan_end"] = int(end_dt.timestamp())
+        return values
+
+    OUTLINE_HELP = {
+        "suggestions_end": "When suggestions close and planning starts, e.g. 26.12. 20:00 or 2026-12-26 20:00",
+        "lan_start": "When the LAN (playing) starts, e.g. 27.12. 14:00; rebuilds the time boxes",
+        "lan_end": "When the LAN ends, e.g. 24:00 or 28.12.2026 03:00; rebuilds the time boxes",
+        "slot_minutes": "Length of each game's time box in minutes (default 60); rebuilds the time boxes",
+    }
+
+    @lan.command(name="create", description="Start a new LAN; suggestions open right away")
+    @app_commands.describe(
+        name="Name of the LAN, e.g. Winter LAN 2026",
+        channel="Channel for suggestions, votes and ratings (default: this one)",
+        ratings_public="Show who gave which rating (default: anonymous)",
+        **OUTLINE_HELP,
+    )
+    async def lan_create(
+        interaction: discord.Interaction,
+        name: str,
+        suggestions_end: str | None = None,
+        lan_start: str | None = None,
+        lan_end: str | None = None,
+        slot_minutes: SlotMinutes | None = None,
+        channel: discord.TextChannel | None = None,
+        ratings_public: bool | None = None,
+    ) -> None:
+        require_admin(interaction)
+        # Read the times before creating anything, so a typo doesn't leave a half-made LAN.
+        times = parse_outline(None, suggestions_end, lan_start, lan_end)
+        session = service.create_session(
+            conn,
+            interaction.guild_id,
+            (channel or interaction.channel).id,
+            name,
+            config.ratings_public if ratings_public is None else ratings_public,
+            int(time.time()),
+        )
+        if times or slot_minutes:
+            try:
+                session = service.set_outline(
+                    conn, session, int(time.time()), config.slot_minutes,
+                    slot_minutes=slot_minutes, **times,
+                )
+            except UserError:
+                # Nothing refers to the LAN yet; remove it so the admin can simply retry.
+                conn.execute("DELETE FROM sessions WHERE id = ?", (session.id,))
+                raise
+        embeds = [bot.outline_embed(session)]
+        if service.slots(conn, session):
+            embeds.append(bot.schedule_embed(session))
+        await interaction.response.send_message(
+            f"🖥️ **{session.name}** is open for suggestions in <#{session.channel_id}>!\n"
+            "Suggest a game with `/suggest`, then vote with 👍 / 👎 under each one. "
+            f"⛔ vetoes a game; everyone has {config.veto_limit} vetoes.",
+            embeds=embeds,
+        )
+        await bot.tick()
+
+    @lan.command(name="edit", description="Change the current LAN: its times, time box length or rating visibility")
+    @app_commands.describe(
+        ratings_public="Show who gave which rating",
+        **OUTLINE_HELP,
+    )
+    async def lan_edit(
+        interaction: discord.Interaction,
+        suggestions_end: str | None = None,
+        lan_start: str | None = None,
+        lan_end: str | None = None,
+        slot_minutes: SlotMinutes | None = None,
+        ratings_public: bool | None = None,
+    ) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        times = parse_outline(session, suggestions_end, lan_start, lan_end)
+        if not times and not slot_minutes and ratings_public is None:
+            raise UserError("Give at least one thing to change. `/lan status` shows the current values.")
+        if times or slot_minutes:
+            session = service.set_outline(
+                conn, session, int(time.time()), config.slot_minutes, slot_minutes=slot_minutes, **times
+            )
+        if ratings_public is not None:
+            session = service.set_ratings_public(conn, session, ratings_public)
+        embeds = [bot.outline_embed(session)]
+        if (lan_start or lan_end or slot_minutes) and service.slots(conn, session):
+            embeds.append(bot.schedule_embed(session))
+        changes = []
+        if times or slot_minutes:
+            changes.append("the outline")
+        if ratings_public is not None:
+            changes.append("ratings are now " + ("shown with names" if ratings_public else "anonymous"))
+        await interaction.response.send_message(
+            f"✏️ Updated **{session.name}**: {', '.join(changes)}.", embeds=embeds
+        )
+        await bot.tick()
+
+    @lan.command(name="plan", description="Close suggestions now and fill the game pool from the votes")
+    async def lan_plan_now(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        await interaction.response.send_message(**bot.enter_planning(session_of(interaction)))
+
+    @lan.command(name="start", description="Start the playing phase now: live votes and ratings")
+    async def lan_start_now(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        await interaction.response.send_message(**bot.enter_playing(session_of(interaction)))
+        await bot.tick()
+
+    @lan.command(name="end", description="End the LAN now and post the ratings summary")
+    async def lan_end_now(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        session, summary = bot.enter_ended(session_of(interaction))
+        await interaction.response.send_message(**summary)
+        await bot.post_feedback(session)
+
+    @lan.command(name="status", description="Show the current LAN and its phase")
+    async def lan_status(interaction: discord.Interaction) -> None:
+        session = session_of(interaction)
+        games = conn.execute(
+            "SELECT COUNT(*) FROM games WHERE session_id = ?", (session.id,)
+        ).fetchone()[0]
+        await interaction.response.send_message(
+            embeds=[
+                render.status(
+                    session,
+                    games,
+                    len(service.pool(conn, session)),
+                    len(service.slots(conn, session)),
+                    bot.default_slot_minutes(session),
+                ),
+                bot.outline_embed(session),
+            ],
+            ephemeral=True,
+        )
+
+    @lan.command(name="feedback", description="Read the feedback on the last LAN (admins)")
+    async def lan_feedback(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        past = service.list_sessions(conn, interaction.guild_id)
+        ended = [s for s in past if s.phase is Phase.ENDED]
+        if not ended:
+            raise UserError("No LAN has ended yet; feedback opens when one ends.")
+        session = ended[0]
+        await interaction.response.send_message(
+            embed=render.feedback_report(session, service.feedback(conn, session), session.ratings_public),
+            ephemeral=True,
+        )
+
+    @lan.command(name="list", description="List the LANs on this server")
+    async def lan_list(interaction: discord.Interaction) -> None:
+        sessions = service.list_sessions(conn, interaction.guild_id)
+        lines = [
+            f"• **{s.name}**: {service.PHASE_LABEL[s.phase]}" for s in sessions
+        ] or ["No LANs yet. Start one with `/lan create`."]
+        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+
+    bot.tree.add_command(lan)
+
+    # --- suggestions ------------------------------------------------------
+
+    @bot.tree.command(name="suggest", description="Suggest a game for the LAN")
+    @app_commands.describe(game="Name of the game", link=LINK_HELP)
+    @app_commands.guild_only()
+    async def suggest(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
+        session = session_of(interaction)
+        existing = service.find_game(conn, session, game)
+        if existing is not None and existing.message_id and session.phase is Phase.SUGGEST:
+            raise UserError(
+                f"**{existing.name}** has already been suggested. Vote for it here: "
+                f"{render.message_link(session, existing.message_id)}"
+            )
+        new_game = service.suggest(conn, session, interaction.user.id, game, link)
+        await interaction.response.defer(ephemeral=True)
+        embed, view = bot.render_suggestion(session, new_game)
+        try:
+            message = await post(session, embed=embed, view=view)
+        except Exception:  # no message to vote on, so no suggestion either
+            conn.execute("DELETE FROM games WHERE id = ?", (new_game.id,))
+            raise
+        service.set_game_message(conn, new_game.id, message.id)
+        await interaction.followup.send(f"Suggested **{new_game.name}**: {message.jump_url}", ephemeral=True)
+
+    @suggest.autocomplete("game")
+    async def suggest_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            return []
+        return [
+            app_commands.Choice(name=f"{name} (already suggested)" if taken else name, value=name)
+            for name, taken in service.name_suggestions(conn, session, current)
+        ]
+
+    async def link_choices(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        """Where to get the game typed in the `game` option: earlier link, Steam, GOG."""
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            return []
+        typed = current.strip()
+        if typed.casefold().startswith(("http://", "https://")):
+            return [app_commands.Choice(name=typed[:100], value=typed)] if len(typed) <= 100 else []
+        name = str(getattr(interaction.namespace, "game", "") or "").strip()
+        found: list[tuple[str, str]] = []
+        game = service.find_game(conn, session, name) if name else None
+        known = (game.link if game else None) or (service.earlier_link(conn, session, name) if name else None)
+        if known:
+            found.append((f"Current: {render.store_name(known)} · {known}", known))
+        if bot.stores is not None:
+            for hit in await bot.stores.search(typed or name):
+                found.append((f"{hit.store} · {hit.title}", hit.url))
+        seen: set[str] = set()
+        result = []
+        for label, url in found:
+            if url not in seen and len(url) <= 100:
+                seen.add(url)
+                result.append(app_commands.Choice(name=label[:100], value=url))
+        return result[:25]
+
+    suggest.autocomplete("link")(link_choices)
+
+    @bot.tree.command(name="link", description="Set or remove where to get a game (who suggested it, or admins)")
+    @app_commands.describe(game="A game of this LAN", link=LINK_HELP + " Leave empty to remove it.")
+    @app_commands.guild_only()
+    async def link_cmd(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
+        session = session_of(interaction)
+        changed = service.set_link(conn, session, game, link, interaction.user.id, is_admin(interaction))
+        if changed.message_id:
+            embed, view = bot.render_suggestion(session, changed)
+            await bot.edit_message(session, changed.message_id, embed=embed, view=view)
+        text = f"**{changed.name}**: {render.get_it(changed)}" if changed.link else f"Removed the link of **{changed.name}**."
+        await interaction.response.send_message(text, ephemeral=True)
+
+    @link_cmd.autocomplete("game")
+    async def link_game_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            return []
+        return [
+            app_commands.Choice(name=name, value=name)
+            for name, taken in service.name_suggestions(conn, session, current, limit=200)
+            if taken
+        ][:25]
+
+    link_cmd.autocomplete("link")(link_choices)
+
+    @bot.tree.command(name="ranking", description="Show the suggested games, best first")
+    @app_commands.guild_only()
+    async def ranking(interaction: discord.Interaction) -> None:
+        session = session_of(interaction)
+        await interaction.response.send_message(
+            embed=render.ranking(
+                session,
+                service.ranking(conn, session, config.veto_threshold),
+                service.past_ratings(conn, session),
+            )
+        )
+
+    # --- pool -------------------------------------------------------------
+
+    pool = app_commands.Group(name="pool", description="The games to vote on during the LAN", guild_only=True)
+
+    @pool.command(name="show", description="Show the game pool")
+    async def pool_show(interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(embed=bot.pool_embed(session_of(interaction)), ephemeral=True)
+
+    @pool.command(name="add", description="Add any game to the pool, suggested or not (planning phase)")
+    @app_commands.describe(game="A suggested game, or any other game", link=LINK_HELP)
+    async def pool_add(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        added = service.pool_add(conn, session, interaction.user.id, game, config.pool_size, link)
+        await interaction.response.send_message(
+            f"Added **{added.name}** to the pool.", embed=bot.pool_embed(session), ephemeral=True
+        )
+
+    @pool.command(name="remove", description="Remove a game from the pool (planning phase)")
+    @app_commands.describe(game="A game in the pool")
+    async def pool_remove(interaction: discord.Interaction, game: str) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        removed = service.pool_remove(conn, session, game)
+        await interaction.response.send_message(
+            f"Removed **{removed.name}** from the pool.", embed=bot.pool_embed(session), ephemeral=True
+        )
+
+    def choices(names: list[str], current: str) -> list[app_commands.Choice[str]]:
+        needle = current.casefold()
+        return [app_commands.Choice(name=n, value=n) for n in names if needle in n.casefold()][:25]
+
+    @pool_add.autocomplete("game")
+    async def pool_add_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            return []
+        in_pool = {service.normalize(g.name) for g in service.pool(conn, session)}
+        return choices(
+            [
+                name for name, _ in service.name_suggestions(conn, session, current, limit=50)
+                if service.normalize(name) not in in_pool
+            ],
+            current,
+        )
+
+    pool_add.autocomplete("link")(link_choices)
+
+    @pool_remove.autocomplete("game")
+    async def pool_remove_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            return []
+        return choices([g.name for g in service.pool(conn, session)], current)
+
+    bot.tree.add_command(pool)
+
+    # --- slots ------------------------------------------------------------
+
+    slot = app_commands.Group(name="slot", description="Time boxes for the games", guild_only=True)
+
+    @slot.command(name="add", description="Add a time box for one game")
+    @app_commands.describe(
+        start="Start, e.g. 27.12. 14:00 or 2026-12-27 14:00",
+        end="End, e.g. 17:00 (default: the LAN's time box length)",
+    )
+    async def slot_add(interaction: discord.Interaction, start: str, end: str | None = None) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        starts, ends = parse_range(start, end, bot.default_slot_minutes(session))
+        added = service.add_slot(conn, session, starts, ends, int(time.time()))
+        await interaction.response.send_message(
+            f"Added a time box: {render.slot_range(added)}.", embed=bot.schedule_embed(session), ephemeral=True
+        )
+
+    @slot.command(name="edit", description="Move or resize a time box, e.g. when a game runs long")
+    @app_commands.describe(
+        number="The number shown in /slot list",
+        start="New start, e.g. 27.12. 15:00 (keeps the length if no end is given)",
+        end="New end, e.g. 17:30",
+        shift_following="Move all later time boxes by the same amount (default: yes)",
+    )
+    async def slot_edit(
+        interaction: discord.Interaction,
+        number: app_commands.Range[int, 1, service.MAX_SLOTS],
+        start: str | None = None,
+        end: str | None = None,
+        shift_following: bool = True,
+    ) -> None:
+        require_admin(interaction)
+        if not start and not end:
+            raise UserError("Give a new `start`, a new `end`, or both.")
+        session = session_of(interaction)
+        current = service.slots(conn, session)
+        if not 1 <= number <= len(current):
+            raise UserError(f"There is no time box #{number}.")
+        old = current[number - 1]
+        if start:
+            starts, ends = parse_range(start, end, (old.ends_at - old.starts_at) // 60)
+        else:
+            old_start = datetime.fromtimestamp(old.starts_at, config.timezone)
+            starts, ends = old.starts_at, int(parse_end(end, old_start).timestamp())
+        service.edit_slot(conn, session, number, starts, ends, shift_following, int(time.time()))
+        await interaction.response.send_message(
+            f"Updated time box #{number}.", embed=bot.schedule_embed(session), ephemeral=True
+        )
+
+    @slot.command(name="list", description="Show the schedule")
+    async def slot_list(interaction: discord.Interaction) -> None:
+        await interaction.response.send_message(embed=bot.schedule_embed(session_of(interaction)), ephemeral=True)
+
+    @slot.command(name="remove", description="Remove a time box that hasn't started")
+    @app_commands.describe(number="The number shown in /slot list")
+    async def slot_remove(
+        interaction: discord.Interaction, number: app_commands.Range[int, 1, service.MAX_SLOTS]
+    ) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        removed = service.remove_slot(conn, session, number)
+        await interaction.response.send_message(
+            f"Removed the time box {render.slot_range(removed)}.", embed=bot.schedule_embed(session), ephemeral=True
+        )
+
+    bot.tree.add_command(slot)
+
+    # --- ratings ----------------------------------------------------------
+
+    @bot.tree.command(name="ratings", description="Show how the games played so far were rated")
+    @app_commands.guild_only()
+    async def ratings(interaction: discord.Interaction) -> None:
+        session = service.open_session(conn, interaction.guild_id)
+        if session is None:
+            past = service.list_sessions(conn, interaction.guild_id)
+            if not past:
+                raise UserError("No LANs yet.")
+            session = past[0]
+        if session.phase in (Phase.SUGGEST, Phase.PLANNING):
+            raise UserError(f"**{session.name}** hasn't started yet.")
+        await interaction.response.send_message(
+            embed=render.ratings(session, service.played(conn, session), f"Ratings for {session.name}"),
+            ephemeral=True,
+        )

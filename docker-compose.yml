@@ -1,0 +1,11 @@
+services:
+  lanbot:
+    build: .
+    restart: unless-stopped
+    env_file: .env
+    environment:
+      TZ: ${TZ:-Europe/Berlin}
+    # The host user that owns ./data. Change it if your user isn't 1000 (see `id`).
+    user: "${PUID:-1000}:${PGID:-1000}"
+    volumes:
+      - ./data:/data

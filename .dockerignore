@@ -1,0 +1,13 @@
+.env
+data
+tests
+.git
+.remember
+__pycache__
+.pytest_cache
+.venv
+
+.github
+assets
+LICENSE
+README.md

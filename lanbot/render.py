@@ -1,0 +1,326 @@
+"""Builds the embeds and button rows the bot posts."""
+
+from __future__ import annotations
+
+from urllib.parse import urlsplit
+
+import discord
+
+from .components import FeedbackComment, LanRate, Rate, SlotVote, SuggestionVote
+from .service import (
+    PHASE_LABEL,
+    Feedback,
+    Game,
+    Phase,
+    RankedGame,
+    RatingSummary,
+    Session,
+    Slot,
+    Tally,
+    normalize,
+)
+
+# Average ratings from earlier LANs: {normalized name: (average, count)}.
+PastRatings = dict[str, tuple[float, int]]
+
+BLURPLE = discord.Colour.blurple()
+GREEN = discord.Colour.green()
+RED = discord.Colour.red()
+GREY = discord.Colour.light_grey()
+
+DESCRIPTION_LIMIT = 4000
+
+
+def ts(unix: int, style: str = "f") -> str:
+    """Discord timestamp: shown in each reader's own time zone."""
+    return f"<t:{unix}:{style}>"
+
+
+def slot_range(slot: Slot) -> str:
+    return f"{ts(slot.starts_at, 'f')} – {ts(slot.ends_at, 't')}"
+
+
+def _clip(lines: list[str]) -> str:
+    text = "\n".join(lines)
+    if len(text) <= DESCRIPTION_LIMIT:
+        return text
+    return text[: DESCRIPTION_LIMIT - 2].rsplit("\n", 1)[0] + "\n…"
+
+
+def stars(average: float | None) -> str:
+    return "no ratings yet" if average is None else f"⭐ {average:.1f}"
+
+
+def past(game: Game, past_ratings: PastRatings) -> str:
+    """` · ⭐ 4.2 earlier` if the game was rated at earlier LANs, else empty."""
+    found = past_ratings.get(normalize(game.name))
+    return f" · ⭐ {found[0]:.1f} earlier" if found else ""
+
+
+STORE_NAMES = {
+    "steampowered.com": "Steam",
+    "steamcommunity.com": "Steam",
+    "gog.com": "GOG",
+    "epicgames.com": "Epic Games",
+    "itch.io": "itch.io",
+    "humblebundle.com": "Humble",
+    "ea.com": "EA",
+    "ubisoft.com": "Ubisoft",
+    "battle.net": "Battle.net",
+    "xbox.com": "Xbox",
+}
+
+
+def store_name(url: str) -> str:
+    """"Steam", "GOG", … or the site's address, so nobody is fooled by a link."""
+    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    for domain, name in STORE_NAMES.items():
+        if host == domain or host.endswith("." + domain):
+            return name
+    return host
+
+
+def _md_url(url: str) -> str:
+    # A ")" would end the markdown link early.
+    return url.replace("(", "%28").replace(")", "%29")
+
+
+def named(game: Game, bold: bool = False) -> str:
+    """The game's name, linked to where to get it if it has a link."""
+    name = discord.utils.escape_markdown(game.name)
+    text = f"**{name}**" if bold else name
+    if not game.link:
+        return text
+    return f"[{text}]({_md_url(game.link)})"
+
+
+def get_it(game: Game) -> str:
+    return f"Get it: [{store_name(game.link)}]({_md_url(game.link)})" if game.link else ""
+
+
+def message_link(session: Session, message_id: int) -> str:
+    return f"https://discord.com/channels/{session.guild_id}/{session.channel_id}/{message_id}"
+
+
+def suggestion(
+    game: Game,
+    tally: Tally,
+    vetoed: bool,
+    voting_open: bool,
+    history: list[tuple[str, float, int]] = (),
+) -> tuple[discord.Embed, discord.ui.View]:
+    lines = [f"Suggested by <@{game.suggested_by}>"]
+    if game.link:
+        lines.append(get_it(game))
+    lines += ["", f"👍 {tally.up}   👎 {tally.down}   ⛔ {tally.veto}"]
+    if vetoed:
+        lines += ["", "⛔ **Vetoed:** out of the running."]
+    if history:
+        earlier = ", ".join(f"{name} {stars(avg)} ({n})" for name, avg, n in history)
+        lines += ["", f"Earlier LANs: {earlier}"]
+    embed = discord.Embed(
+        title=f"🎮 {game.name}",
+        url=game.link,
+        description=_clip(lines),
+        colour=RED if vetoed else BLURPLE,
+    )
+    view = discord.ui.View(timeout=None)
+    for kind in ("up", "down", "veto"):
+        view.add_item(SuggestionVote(game.id, kind, disabled=not voting_open))
+    return embed, view
+
+
+def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRatings) -> discord.Embed:
+    lines = []
+    place = 0
+    for r in ranked:
+        if r.vetoed:
+            continue
+        place += 1
+        lines.append(
+            f"**{place}.** {named(r.game)}: {r.tally.score:+d} (👍 {r.tally.up} 👎 {r.tally.down})"
+            + past(r.game, past_ratings)
+        )
+    vetoed = [r.game.name for r in ranked if r.vetoed]
+    if vetoed:
+        lines += ["", "⛔ **Vetoed:** " + ", ".join(vetoed)]
+    if not lines:
+        lines = ["No suggestions yet. Use `/suggest`."]
+    return discord.Embed(title=f"Ranking for {session.name}", description=_clip(lines), colour=BLURPLE)
+
+
+def pool(
+    session: Session, games: list[Game], scores: dict[int, Tally], size: int,
+    past_ratings: PastRatings,
+) -> discord.Embed:
+    lines = [
+        f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}" for g in games
+    ] or ["The pool is empty. Add games with `/pool add`."]
+    return discord.Embed(
+        title=f"Game pool for {session.name} ({len(games)}/{size})",
+        description=_clip(lines),
+        colour=BLURPLE,
+    )
+
+
+def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) -> discord.Embed:
+    lines = []
+    for number, slot in enumerate(all_slots, start=1):
+        if slot.game_id:
+            what = f"**{games[slot.game_id].name}**"
+        elif slot.resolved:
+            what = "no game left"
+        elif slot.vote_open:
+            what = "vote open"
+        else:
+            what = "to be voted"
+        lines.append(f"**#{number}** {slot_range(slot)}: {what}")
+    if not lines:
+        lines = ["No time boxes yet. Add them with `/slot add`."]
+    return discord.Embed(title=f"Schedule for {session.name}", description=_clip(lines), colour=BLURPLE)
+
+
+def slot_vote(
+    number: int,
+    slot: Slot,
+    options: list[Game],
+    counts: dict[int, int],
+    past_ratings: PastRatings,
+    winner: Game | None = None,
+) -> tuple[discord.Embed, discord.ui.View | None]:
+    closed = winner is not None or slot.resolved
+    lines = [f"Time box **#{number}**: {slot_range(slot)}", ""]
+    if not options:
+        lines.append("No games left in the pool.")
+    for g in sorted(options, key=lambda g: (-counts.get(g.id, 0), g.name.casefold())):
+        mark = "🏆 " if winner and g.id == winner.id else ""
+        lines.append(f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}")
+    if closed:
+        lines += ["", f"Vote closed. Playing **{winner.name}**." if winner else "Vote closed."]
+    else:
+        lines += ["", f"Click a game to vote. The vote closes {ts(slot.starts_at, 'R')}."]
+    embed = discord.Embed(
+        title="🗳️ What do we play next?",
+        description=_clip(lines),
+        colour=GREY if closed else BLURPLE,
+    )
+    if not options:
+        return embed, None
+    view = discord.ui.View(timeout=None)
+    for g in options:
+        view.add_item(
+            SlotVote(
+                slot.id, g.id, label=f"{g.name} · {counts.get(g.id, 0)}",
+                disabled=closed, winner=bool(winner and g.id == winner.id),
+            )
+        )
+    return embed, view
+
+
+def announcement(number: int, slot: Slot, game: Game | None) -> str:
+    if game is None:
+        return f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
+    text = f"🎮 Time box **#{number}** starts now: **{game.name}** until {ts(slot.ends_at, 't')}. Have fun!"
+    # <…> keeps Discord from adding a big preview of the store page.
+    return text + (f"\nGet it: <{game.link}>" if game.link else "")
+
+
+def rating(
+    number: int,
+    game: Game,
+    summary: RatingSummary,
+    public: bool,
+    slot: Slot,
+) -> tuple[discord.Embed, discord.ui.View]:
+    lines = [
+        f"Time box **#{number}** ends {ts(slot.ends_at, 'R')}. How was it?",
+        "",
+        f"{stars(summary.average)} from {summary.count} "
+        f"player{'s' if summary.count != 1 else ''}",
+    ]
+    if public and summary.by_user:
+        lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in summary.by_user]
+    lines += ["", "You can change your rating until the feedback round after the LAN closes."]
+    embed = discord.Embed(title=f"⭐ Rate {game.name}", description=_clip(lines), colour=GREEN)
+    view = discord.ui.View(timeout=None)
+    for value in range(1, 6):
+        view.add_item(Rate(slot.id, value))
+    return embed, view
+
+
+def ratings(session: Session, played: list[tuple[Slot, Game, RatingSummary]], title: str) -> discord.Embed:
+    ordered = sorted(played, key=lambda p: (p[2].average is None, -(p[2].average or 0)))
+    lines = [
+        f"**{i}.** {game.name}: {stars(summary.average)} ({summary.count})"
+        + (f" · [rate]({message_link(session, slot.rating_message_id)})" if slot.rating_message_id else "")
+        for i, (slot, game, summary) in enumerate(ordered, start=1)
+    ] or ["No games played yet."]
+    return discord.Embed(title=title, description=_clip(lines), colour=GREEN)
+
+
+def status(
+    session: Session, games: int, pool_size: int, slot_count: int, slot_minutes: int
+) -> discord.Embed:
+    embed = discord.Embed(title=f"🖥️ {session.name}", colour=BLURPLE)
+    embed.add_field(name="Phase", value=PHASE_LABEL[session.phase])
+    embed.add_field(name="Channel", value=f"<#{session.channel_id}>")
+    embed.add_field(name="Suggestions", value=str(games))
+    embed.add_field(name="Pool", value=str(pool_size))
+    embed.add_field(name="Time boxes", value=f"{slot_count} (default length {slot_minutes} min)")
+    embed.add_field(name="Ratings", value="with names" if session.ratings_public else "anonymous")
+    return embed
+
+
+def outline(session: Session, vote_lead_minutes: int) -> discord.Embed:
+    """When each phase runs. Times not set are switched by an admin."""
+    by_hand = "until an admin moves on"
+    suggestions = f"until {ts(session.suggestions_end)}" if session.suggestions_end else by_hand
+    if session.lan_start:
+        planning = f"until {ts(session.lan_start - vote_lead_minutes * 60)}"
+        playing = f"{ts(session.lan_start)} – {ts(session.lan_end) if session.lan_end else 'open end'}"
+        playing += f"\nThe vote for the first game opens {vote_lead_minutes} min before."
+    else:
+        planning = by_hand
+        playing = f"until {ts(session.lan_end)}" if session.lan_end else "start and end set by an admin"
+    embed = discord.Embed(title=f"🗓️ Outline for {session.name}", colour=BLURPLE)
+    for phase, text in (
+        (Phase.SUGGEST, "💡 Suggestions: " + suggestions),
+        (Phase.PLANNING, "📋 Planning: " + planning),
+        (Phase.PLAYING, "🎮 Playing: " + playing),
+    ):
+        marker = " ← now" if session.phase is phase else ""
+        name, _, value = text.partition(": ")
+        embed.add_field(name=name + marker, value=value, inline=False)
+    return embed
+
+
+def feedback_prompt(
+    session: Session, fb: Feedback, closes_at: int, public: bool
+) -> tuple[discord.Embed, discord.ui.View]:
+    lines = [
+        "How was the LAN? Rate it and tell us what to keep or change.",
+        "Missed rating a game? Use the **rate** links above.",
+        "",
+        f"{stars(fb.average)} from {fb.count} player{'s' if fb.count != 1 else ''}"
+        f" · {len(fb.comments)} written",
+    ]
+    if public and fb.by_user:
+        lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in fb.by_user]
+    lines += ["", f"Feedback closes {ts(closes_at, 'R')}."]
+    embed = discord.Embed(title=f"💬 Feedback for {session.name}", description=_clip(lines), colour=GREEN)
+    view = discord.ui.View(timeout=None)
+    for value in range(1, 6):
+        view.add_item(LanRate(session.id, value))
+    view.add_item(FeedbackComment(session.id))
+    return embed, view
+
+
+def feedback_report(session: Session, fb: Feedback, public: bool) -> discord.Embed:
+    """For admins: the LAN rating and the written feedback."""
+    lines = [f"{stars(fb.average)} from {fb.count} player{'s' if fb.count != 1 else ''}", ""]
+    if not fb.comments:
+        lines.append("No written feedback yet.")
+    for user, comment in fb.comments:
+        quoted = "\n".join("> " + line for line in comment.splitlines())
+        lines += [f"<@{user}>:" if public else "Anonymous:", quoted, ""]
+    return discord.Embed(title=f"💬 Feedback for {session.name}", description=_clip(lines), colour=GREEN)

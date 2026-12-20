@@ -1,0 +1,10 @@
+.env
+data/*
+!data/.gitkeep
+__pycache__/
+.pytest_cache/
+.venv/
+
+# Local tool settings and notes, never published
+.claude/
+.remember/

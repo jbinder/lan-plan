@@ -1,0 +1,412 @@
+"""The Discord client: button handlers and the scheduler for the playing phase."""
+
+from __future__ import annotations
+
+import logging
+import sqlite3
+import time
+
+import discord
+from discord import app_commands
+from discord.ext import tasks
+
+from . import render, service
+from .components import ALL_DYNAMIC_ITEMS, FeedbackModal
+from .config import Config
+from .service import Session, Slot, UserError
+from .stores import StoreSearch
+
+log = logging.getLogger(__name__)
+
+TICK_SECONDS = 20
+
+
+class LanBot(discord.Client):
+    def __init__(self, config: Config, conn: sqlite3.Connection) -> None:
+        super().__init__(
+            intents=discord.Intents.default(),
+            # The bot names players in messages; it never pings anyone.
+            allowed_mentions=discord.AllowedMentions.none(),
+        )
+        self.config = config
+        self.conn = conn
+        self.stores = StoreSearch() if config.store_lookup else None
+        self.tree = app_commands.CommandTree(self)
+        self.tree.on_error = self.on_app_command_error
+
+    async def setup_hook(self) -> None:
+        from .commands import register  # avoids an import cycle
+
+        self.add_dynamic_items(*ALL_DYNAMIC_ITEMS)
+        register(self)
+        if self.config.guild_id:
+            guild = discord.Object(id=self.config.guild_id)
+            self.tree.copy_global_to(guild=guild)
+            await self.tree.sync(guild=guild)
+            # Remove commands registered globally by an earlier start without
+            # GUILD_ID; otherwise each command shows up twice in that server.
+            self.tree.clear_commands(guild=None)
+            await self.tree.sync()
+        else:
+            await self.tree.sync()
+        self.scheduler.start()
+
+    async def close(self) -> None:
+        if self.stores is not None:
+            await self.stores.close()
+        await super().close()
+
+    async def on_ready(self) -> None:
+        log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
+
+    # --- errors -----------------------------------------------------------
+
+    @staticmethod
+    async def reply_error(interaction: discord.Interaction, message: str) -> None:
+        if interaction.response.is_done():
+            await interaction.followup.send(message, ephemeral=True)
+        else:
+            await interaction.response.send_message(message, ephemeral=True)
+
+    async def on_app_command_error(
+        self, interaction: discord.Interaction, error: app_commands.AppCommandError
+    ) -> None:
+        original = getattr(error, "original", error)
+        if isinstance(original, UserError):
+            await self.reply_error(interaction, str(original))
+            return
+        log.error("Command failed", exc_info=original)
+        await self.reply_error(interaction, "Something went wrong. Check the bot's logs.")
+
+    def session_for(self, interaction: discord.Interaction, session_id: int) -> Session:
+        session = service.get_session(self.conn, session_id)
+        if session.guild_id != interaction.guild_id:
+            raise UserError("This button doesn't belong to this server.")
+        return session
+
+    async def _button(self, interaction: discord.Interaction, handler) -> None:  # noqa: ANN001
+        try:
+            await handler()
+        except UserError as exc:
+            await self.reply_error(interaction, str(exc))
+        except Exception:
+            log.exception("Button failed")
+            await self.reply_error(interaction, "Something went wrong. Check the bot's logs.")
+
+    # --- buttons ----------------------------------------------------------
+
+    async def handle_suggestion_vote(
+        self, interaction: discord.Interaction, game_id: int, kind: str
+    ) -> None:
+        async def run() -> None:
+            game = service.get_game(self.conn, game_id)
+            if game is None:
+                raise UserError("That game no longer exists.")
+            session = self.session_for(interaction, game.session_id)
+            confirmation = service.cast_vote(
+                self.conn, game, interaction.user.id, kind, self.config.veto_limit
+            )
+            embed, view = self.render_suggestion(session, game)
+            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.followup.send(confirmation, ephemeral=True)
+
+        await self._button(interaction, run)
+
+    async def handle_slot_vote(
+        self, interaction: discord.Interaction, slot_id: int, game_id: int
+    ) -> None:
+        async def run() -> None:
+            slot = service.get_slot(self.conn, slot_id)
+            if slot is None:
+                raise UserError("This vote no longer exists.")
+            session = self.session_for(interaction, slot.session_id)
+            confirmation = service.cast_slot_vote(self.conn, slot_id, interaction.user.id, game_id)
+            embed, view = render.slot_vote(
+                self.slot_number(session, slot),
+                slot,
+                service.candidates(self.conn, session),
+                service.slot_vote_counts(self.conn, slot),
+                service.past_ratings(self.conn, session),
+            )
+            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.followup.send(confirmation, ephemeral=True)
+
+        await self._button(interaction, run)
+
+    async def handle_rating(self, interaction: discord.Interaction, slot_id: int, stars: int) -> None:
+        async def run() -> None:
+            slot = service.get_slot(self.conn, slot_id)
+            if slot is None:
+                raise UserError("There is nothing to rate here.")
+            session = self.session_for(interaction, slot.session_id)
+            confirmation = service.rate(
+                self.conn, slot_id, interaction.user.id, stars, int(time.time()), self.feedback_seconds
+            )
+            embed, view = self.render_rating(session, slot)
+            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.followup.send(confirmation, ephemeral=True)
+
+        await self._button(interaction, run)
+
+    @property
+    def feedback_seconds(self) -> int:
+        return self.config.feedback_days * 86400
+
+    async def handle_lan_rating(self, interaction: discord.Interaction, session_id: int, stars: int) -> None:
+        async def run() -> None:
+            session = self.session_for(interaction, session_id)
+            confirmation = service.rate_lan(
+                self.conn, session, interaction.user.id, stars, int(time.time()), self.feedback_seconds
+            )
+            embed, view = self.render_feedback(session)
+            await interaction.response.edit_message(embed=embed, view=view)
+            await interaction.followup.send(confirmation, ephemeral=True)
+
+        await self._button(interaction, run)
+
+    async def handle_feedback_button(self, interaction: discord.Interaction, session_id: int) -> None:
+        async def run() -> None:
+            session = self.session_for(interaction, session_id)
+            # Check before opening the form, so nobody writes text that can't be saved.
+            service.require_feedback_open(session, int(time.time()), self.feedback_seconds)
+            await interaction.response.send_modal(
+                FeedbackModal(
+                    session.id,
+                    service.own_comment(self.conn, session, interaction.user.id),
+                    service.MAX_COMMENT_LENGTH,
+                )
+            )
+
+        await self._button(interaction, run)
+
+    async def handle_feedback_text(self, interaction: discord.Interaction, session_id: int, text: str) -> None:
+        async def run() -> None:
+            session = self.session_for(interaction, session_id)
+            confirmation = service.comment_lan(
+                self.conn, session, interaction.user.id, text, int(time.time()), self.feedback_seconds
+            )
+            await interaction.response.send_message(confirmation, ephemeral=True)
+            # Update the counts on the feedback message the form was opened from.
+            if interaction.message is not None:
+                embed, view = self.render_feedback(session)
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                except discord.HTTPException:
+                    log.warning("Couldn't update the feedback message of LAN %r", session.name)
+
+        await self._button(interaction, run)
+
+    # --- rendering helpers ------------------------------------------------
+
+    def render_suggestion(self, session: Session, game: service.Game):  # noqa: ANN201
+        tally = service.tally(self.conn, game.id)
+        history = service.rating_history(self.conn, session.guild_id, game.name, session.id)  # per LAN
+        return render.suggestion(
+            game,
+            tally,
+            vetoed=tally.veto >= self.config.veto_threshold,
+            voting_open=session.phase is service.Phase.SUGGEST,
+            history=history,
+        )
+
+    def render_rating(self, session: Session, slot: Slot):  # noqa: ANN201
+        game = service.get_game(self.conn, slot.game_id)
+        return render.rating(
+            self.slot_number(session, slot),
+            game,
+            service.rating_summary(self.conn, slot),
+            session.ratings_public,
+            slot,
+        )
+
+    def render_feedback(self, session: Session):  # noqa: ANN201
+        return render.feedback_prompt(
+            session,
+            service.feedback(self.conn, session),
+            service.feedback_closes_at(session, self.feedback_seconds),
+            session.ratings_public,
+        )
+
+    def default_slot_minutes(self, session: Session) -> int:
+        return session.slot_minutes or self.config.slot_minutes
+
+    def pool_embed(self, session: Session) -> discord.Embed:
+        games = service.pool(self.conn, session)
+        scores = {g.id: service.tally(self.conn, g.id) for g in games}
+        return render.pool(
+            session, games, scores, self.config.pool_size, service.past_ratings(self.conn, session)
+        )
+
+    def schedule_embed(self, session: Session) -> discord.Embed:
+        games = {
+            g.id: g
+            for g in map(service.Game.from_row, self.conn.execute(
+                "SELECT * FROM games WHERE session_id = ?", (session.id,)
+            ))
+        }
+        return render.schedule(session, service.slots(self.conn, session), games)
+
+    def outline_embed(self, session: Session) -> discord.Embed:
+        return render.outline(session, self.config.vote_lead_minutes)
+
+    # --- phase changes (by command or by the outline) ---------------------
+
+    def enter_planning(self, session: Session) -> dict:
+        session = service.close_suggestions(
+            self.conn, session, self.config.veto_threshold, self.config.pool_size
+        )
+        until = (
+            f" until the LAN starts {render.ts(session.lan_start, 'R')}" if session.lan_start else ""
+        )
+        return {
+            "content": (
+                f"📋 Suggestions for **{session.name}** are closed. Planning phase{until}.\n"
+                "The pool was filled from the votes. Admins can add any game with `/pool add`, "
+                "suggested or not, remove games with `/pool remove`, and adjust the time boxes "
+                "with `/slot edit`."
+            ),
+            "embed": self.pool_embed(session),
+        }
+
+    def enter_playing(self, session: Session) -> dict:
+        session = service.start_playing(self.conn, session)
+        return {
+            "content": (
+                f"🚀 **{session.name}** is starting! Near the end of each time box I'll ask you "
+                "to rate the current game, then open the vote for the next one. "
+                "No game is played twice."
+            ),
+            "embed": self.schedule_embed(session),
+        }
+
+    def enter_ended(self, session: Session) -> tuple[Session, dict]:
+        """End the LAN. Returns the summary to post; post_feedback follows it."""
+        session = service.end_session(self.conn, session, int(time.time()))
+        return session, {
+            "content": f"🏁 **{session.name}** is over. Thanks for playing!",
+            "embed": render.ratings(
+                session, service.played(self.conn, session), f"Ratings for {session.name}"
+            ),
+        }
+
+    async def post_feedback(self, session: Session) -> None:
+        channel = await self.channel_for(session)
+        if channel is None:
+            return
+        embed, view = self.render_feedback(session)
+        await channel.send(embed=embed, view=view)
+
+    def slot_number(self, session: Session, slot: Slot) -> int:
+        ids = [s.id for s in service.slots(self.conn, session)]
+        return ids.index(slot.id) + 1
+
+    async def channel_for(self, session: Session) -> discord.abc.Messageable | None:
+        channel = self.get_channel(session.channel_id)
+        if channel is None:
+            try:
+                channel = await self.fetch_channel(session.channel_id)
+            except discord.HTTPException:
+                log.warning("Can't reach channel %s of LAN %r", session.channel_id, session.name)
+                return None
+        return channel
+
+    async def edit_message(self, session: Session, message_id: int, **kwargs) -> None:  # noqa: ANN003
+        channel = await self.channel_for(session)
+        if channel is None:
+            return
+        try:
+            await channel.get_partial_message(message_id).edit(**kwargs)
+        except discord.HTTPException:
+            log.warning("Couldn't edit message %s in LAN %r", message_id, session.name)
+
+    # --- scheduler --------------------------------------------------------
+
+    @tasks.loop(seconds=TICK_SECONDS)
+    async def scheduler(self) -> None:
+        await self.tick()
+
+    @scheduler.before_loop
+    async def before_scheduler(self) -> None:
+        await self.wait_until_ready()
+
+    async def tick(self) -> None:
+        now = int(time.time())
+        rows = self.conn.execute("SELECT * FROM sessions WHERE phase != 'ended'").fetchall()
+        for row in rows:
+            session = Session.from_row(row)
+            try:
+                session = await self.follow_outline(session, now)
+                if session.phase is service.Phase.PLAYING:
+                    await self.run_session(session, now)
+            except Exception:
+                log.exception("Scheduler failed for LAN %r", session.name)
+
+    async def follow_outline(self, session: Session, now: int) -> Session:
+        """Switch phases when the outline's times are reached, and announce it."""
+        change = service.due_phase_change(
+            session,
+            service.slots(self.conn, session),
+            now,
+            self.config.vote_lead_minutes * 60,
+            self.config.rating_grace_minutes * 60,
+        )
+        if change is None:
+            return session
+        channel = await self.channel_for(session)
+        if channel is None:
+            return session
+        if change == "plan":
+            await channel.send(**self.enter_planning(session))
+        elif change == "start":
+            try:
+                message = self.enter_playing(session)
+            except UserError as exc:
+                if not session.start_warned:
+                    service.mark_start_warned(self.conn, session)
+                    await channel.send(
+                        f"⚠️ **{session.name}** should start now, but: {exc} "
+                        "Fix it, then run `/lan start`."
+                    )
+                return session
+            await channel.send(**message)
+        elif change == "end":
+            session, summary = self.enter_ended(session)
+            await channel.send(**summary)
+            await self.post_feedback(session)
+        return service.get_session(self.conn, session.id)
+
+    async def run_session(self, session: Session, now: int) -> None:
+        all_slots = service.slots(self.conn, session)
+        actions = service.due_actions(all_slots, now, self.config.vote_lead_minutes * 60)
+        if not actions:
+            return
+        channel = await self.channel_for(session)
+        if channel is None:
+            return
+        numbers = {s.id: i for i, s in enumerate(all_slots, start=1)}
+        for action in actions:
+            slot = service.get_slot(self.conn, action.slot.id)
+            number = numbers[slot.id]
+            if action.kind == "resolve":
+                options = service.candidates(self.conn, session)
+                counts = service.slot_vote_counts(self.conn, slot)
+                winner = service.resolve_slot(self.conn, slot)
+                slot = service.get_slot(self.conn, slot.id)
+                if slot.vote_message_id:
+                    embed, view = render.slot_vote(
+                        number, slot, options, counts, service.past_ratings(self.conn, session), winner
+                    )
+                    await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
+                await channel.send(render.announcement(number, slot, winner))
+            elif action.kind == "open_vote":
+                options = service.candidates(self.conn, session)
+                embed, view = render.slot_vote(
+                    number, slot, options, {}, service.past_ratings(self.conn, session)
+                )
+                kwargs = {"embed": embed} if view is None else {"embed": embed, "view": view}
+                message = await channel.send(**kwargs)
+                service.set_vote_message(self.conn, slot, message.id)
+            elif action.kind == "rate" and slot.game_id is not None:
+                embed, view = self.render_rating(session, slot)
+                message = await channel.send(embed=embed, view=view)
+                service.set_rating_message(self.conn, slot, message.id)
