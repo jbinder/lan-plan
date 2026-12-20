@@ -35,6 +35,7 @@ class LanBot(discord.Client):
         self.stores = StoreSearch() if config.store_lookup else None
         self.images = ImageCache(Path(config.db_path).parent / "images")
         self.tree = app_commands.CommandTree(self)
+        self._guild_commands_checked = False
         self.tree.on_error = self.on_app_command_error
 
     async def setup_hook(self) -> None:
@@ -62,6 +63,23 @@ class LanBot(discord.Client):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
+        if not self.config.guild_id and not self._guild_commands_checked:
+            self._guild_commands_checked = True  # on_ready also fires after reconnects
+            await self.remove_guild_commands()
+
+    async def remove_guild_commands(self) -> None:
+        """Drop commands an earlier start with GUILD_ID registered for one server.
+
+        Without GUILD_ID the commands are global; old server-only copies would
+        make each command show up twice there.
+        """
+        for guild in self.guilds:
+            try:
+                if await self.tree.fetch_commands(guild=guild):
+                    await self.tree.sync(guild=guild)  # the tree has none for this server
+                    log.info("Removed the server-only commands of %s", guild.name)
+            except discord.HTTPException as exc:
+                log.warning("Couldn't check the commands of %s: %s", guild.name, exc)
 
     # --- errors -----------------------------------------------------------
 

@@ -13,6 +13,19 @@ The bot switches phases on time and announces each one, or admins switch by hand
 
 The image is about 60 MB and the bot uses around 35–50 MB of RAM.
 
+## Try it
+
+To try LAN.plan without hosting it, add the hosted test instance to your server:
+
+**[Add LAN.plan to your server](https://discord.com/oauth2/authorize?client_id=1584229217309032594&scope=bot+applications.commands&permissions=117760)**
+
+Then run `/lan create` in the channel where the bot should post.
+
+- **No guarantees:** this is a hobby instance for trying things out. It runs the latest code, may be down, restarted or reset at any time, and its data may be lost. For a real LAN, [host your own](#setup); it's one `docker compose` command.
+- **Times:** the times you enter are read as German time (`Europe/Berlin`). Discord shows them to everyone in their own time zone.
+- **What it stores:** your server's ID and the LAN's channel, LAN names and times, the games with their details, and the Discord user IDs of whoever suggested, voted or rated, along with the written feedback. It can't read the content of your server's messages. Each server's data is kept apart. Removing the bot doesn't delete the data; [open an issue](https://github.com/jbinder/lan-plan/issues) if you'd like it removed.
+- **Store lookups:** game names typed into the autocomplete are looked up on Steam and GOG from the server the bot runs on.
+
 ## Setup
 
 You only need Docker with Compose.
