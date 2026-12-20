@@ -98,6 +98,30 @@ def get_it(game: Game) -> str:
     return f"Get it: [{store_name(game.link)}]({_md_url(game.link)})" if game.link else ""
 
 
+def details_line(game: Game) -> str:
+    """🏷️ Strategy · 🔌 LAN, Online, Co-op · 👥 up to 8"""
+    parts = []
+    if game.genres:
+        parts.append(f"🏷️ {discord.utils.escape_markdown(game.genres)}")
+    if game.modes:
+        parts.append(f"🔌 {discord.utils.escape_markdown(game.modes)}")
+    if game.max_players:
+        parts.append(f"👥 up to {game.max_players}")
+    return " · ".join(parts)
+
+
+def brief(game: Game) -> str:
+    """A short hint for lists: ` · Strategy · LAN · 👥 8`."""
+    parts = []
+    if game.genres:
+        parts.append(discord.utils.escape_markdown(game.genres.split(",")[0].strip()))
+    if game.modes and "LAN" in game.modes.split(", "):
+        parts.append("LAN")
+    if game.max_players:
+        parts.append(f"👥 {game.max_players}")
+    return "".join(f" · {p}" for p in parts)
+
+
 def message_link(session: Session, message_id: int) -> str:
     return f"https://discord.com/channels/{session.guild_id}/{session.channel_id}/{message_id}"
 
@@ -108,10 +132,13 @@ def suggestion(
     vetoed: bool,
     voting_open: bool,
     history: list[tuple[str, float, int]] = (),
+    image: str | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [f"Suggested by <@{game.suggested_by}>"]
     if game.link:
         lines.append(get_it(game))
+    if details_line(game):
+        lines.append(details_line(game))
     lines += ["", f"👍 {tally.up}   👎 {tally.down}   ⛔ {tally.veto}"]
     if vetoed:
         lines += ["", "⛔ **Vetoed:** out of the running."]
@@ -124,6 +151,8 @@ def suggestion(
         description=_clip(lines),
         colour=RED if vetoed else BLURPLE,
     )
+    if image:
+        embed.set_image(url=image)
     view = discord.ui.View(timeout=None)
     for kind in ("up", "down", "veto"):
         view.add_item(SuggestionVote(game.id, kind, disabled=not voting_open))
@@ -139,7 +168,7 @@ def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRating
         place += 1
         lines.append(
             f"**{place}.** {named(r.game)}: {r.tally.score:+d} (👍 {r.tally.up} 👎 {r.tally.down})"
-            + past(r.game, past_ratings)
+            + past(r.game, past_ratings) + brief(r.game)
         )
     vetoed = [r.game.name for r in ranked if r.vetoed]
     if vetoed:
@@ -154,7 +183,7 @@ def pool(
     past_ratings: PastRatings,
 ) -> discord.Embed:
     lines = [
-        f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}" for g in games
+        f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}{brief(g)}" for g in games
     ] or ["The pool is empty. Add games with `/pool add`."]
     return discord.Embed(
         title=f"Game pool for {session.name} ({len(games)}/{size})",
@@ -194,7 +223,7 @@ def slot_vote(
         lines.append("No games left in the pool.")
     for g in sorted(options, key=lambda g: (-counts.get(g.id, 0), g.name.casefold())):
         mark = "🏆 " if winner and g.id == winner.id else ""
-        lines.append(f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}")
+        lines.append(f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}{brief(g)}")
     if closed:
         lines += ["", f"Vote closed. Playing **{winner.name}**." if winner else "Vote closed."]
     else:
@@ -217,12 +246,21 @@ def slot_vote(
     return embed, view
 
 
+def now_playing(game: Game, image: str | None) -> discord.Embed | None:
+    """A small card for the game that starts: its details and image, if known."""
+    if not (image or details_line(game) or game.link):
+        return None
+    embed = discord.Embed(title=game.name, url=game.link, description=details_line(game) or None, colour=GREEN)
+    if image:
+        embed.set_image(url=image)
+    return embed
+
+
 def announcement(number: int, slot: Slot, game: Game | None) -> str:
     if game is None:
         return f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
-    text = f"🎮 Time box **#{number}** starts now: **{game.name}** until {ts(slot.ends_at, 't')}. Have fun!"
-    # <…> keeps Discord from adding a big preview of the store page.
-    return text + (f"\nGet it: <{game.link}>" if game.link else "")
+    # The link and image follow in the now_playing card.
+    return f"🎮 Time box **#{number}** starts now: **{game.name}** until {ts(slot.ends_at, 't')}. Have fun!"
 
 
 def rating(

@@ -2,16 +2,14 @@
 
 # LAN.plan
 
-A self-hosted Discord bot for planning which games to play at a LAN party.
+A self-hosted Discord bot for planning which games to play at a LAN party. Each LAN goes through four phases:
 
-- **Outline:** when you set up a LAN, you can give it times: when suggestions close, and when the LAN starts and ends. The bot then switches phases on time and announces each one. Without times, admins switch phases by hand.
-- **Suggestion phase:** players suggest games and vote 👍 / 👎 under each one. ⛔ vetoes a game out of the running (2 vetoes per player by default).
-- **Where to get it:** each game can have an optional link to a store or website. While you type it, the bot offers matching games from Steam and GOG.
-- **Schedule:** a LAN has a start and an end, split into time boxes of a set length, e.g. 14:00 to 24:00 in 1-hour boxes. Each box can be moved, resized, removed or added afterwards. If a game runs long, the later boxes shift with it.
-- **Planning phase:** the best games fill the game pool automatically. Admins adjust the pool, including adding games nobody suggested, and the schedule.
-- **Playing phase:** near the end of each time box, the bot first asks everyone to rate the current game with 1–5 stars, then opens the vote for the next game. The winner is announced when its time box starts. No game is played twice.
-- **Feedback:** when the LAN ends, players rate the whole LAN and can write feedback in a short form. Games they missed rating can still be rated for a week.
-- **Sessions:** each LAN is its own session, but ratings carry over. A game rated at earlier LANs shows its average when it's suggested again, in the ranking, in the pool and in the live vote. `/suggest` autocompletes from games already suggested and from earlier LANs, which avoids duplicates.
+1. **💡 Suggestion:** players suggest games and vote 👍 / 👎 / ⛔ on each one. Picking a game from Steam or GOG fills in its name, store link, genre, multiplayer modes and image.
+2. **📋 Planning:** the best games fill the game pool. Admins fine-tune the pool and the schedule of time boxes.
+3. **🎮 Playing:** near the end of each time box, everyone rates the current game, then votes for the next one. No game is played twice.
+4. **🏁 Ended:** players rate the whole LAN, write feedback and rate games they missed.
+
+The bot switches phases on time and announces each one, or admins switch by hand. Ratings and links carry over to later LANs, and each Discord server's data is kept separate.
 
 The image is about 60 MB and the bot uses around 35–50 MB of RAM.
 
@@ -24,13 +22,13 @@ You only need Docker with Compose.
    - **Bot → Privileged Gateway Intents:** leave them all off; the bot doesn't need them.
    - **Optional, under General Information:** an app icon (`assets/logo-512.png`), a description and tags. Upload the icon under **Bot → Icon** as well.
 2. **Keep it private (optional).** To make sure only you can add the bot to servers, set **Installation → Install Link** to **None** first, then turn off **Bot → Public Bot**. Discord refuses the second step while an install link is set. A new application isn't listed anywhere either way.
-3. **Invite the bot to your server.** Under **OAuth2 → URL Generator**, tick the scopes **bot** and **applications.commands**, and the bot permissions **View Channels**, **Send Messages**, **Embed Links** and **Read Message History**. Open the generated URL, pick your server and click **Authorize**. Or use this link with your **General Information → Application ID**:
+3. **Invite the bot to your server.** Under **OAuth2 → URL Generator**, tick the scopes **bot** and **applications.commands**, and the bot permissions **View Channels**, **Send Messages**, **Embed Links**, **Attach Files** and **Read Message History**. Open the generated URL, pick your server and click **Authorize**. Or use this link with your **General Information → Application ID**:
 
    ```
-   https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=84992
+   https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=117760
    ```
 
-   Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
+   **Attach Files** lets the bot post game images from its own cache; without it, cards show the images from the stores' servers instead. Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
 4. **Configure it:**
 
    ```sh
@@ -50,11 +48,11 @@ You only need Docker with Compose.
 
    For a quick test run, give it times a few minutes ahead and short time boxes, for example `/lan create name:Test suggestions_end:16:30 lan_start:16:45 lan_end:18:00 slot_minutes:15`, and set `VOTE_LEAD_MINUTES=3` in `.env`. `/lan plan`, `/lan start` and `/lan end` skip ahead to the next phase whenever you don't want to wait.
 
-The database is saved to `./data/lanbot.sqlite3` on the host, so it survives restarts and updates. To back it up, copy that file.
+The database is saved to `./data/lanbot.sqlite3` on the host, so it survives restarts and updates, and game images are cached in `./data/images/`. To back it up, copy the `data` folder.
 
 **Changing `.env`:** run `docker compose up -d --force-recreate` so the bot picks up the new settings.
 
-**Several servers:** one bot can be on several servers. Each server's LANs, games, votes, ratings and feedback are kept apart, and earlier ratings and links only carry over within the same server. The settings in `.env` apply to all of them.
+**Several servers:** one bot can be on several servers. Their data is kept apart (see [Across LANs and servers](#across-lans-and-servers)), and the settings in `.env` apply to all of them.
 
 **Updating:** run `docker compose up -d --build` again after pulling new code.
 
@@ -83,11 +81,13 @@ Everything is optional. See `.env.example` for the full list.
 | `RATING_GRACE_MINUTES` | `30` | With an outline, how long ratings stay open after the last game before the LAN ends on its own. |
 | `RATINGS_PUBLIC` | `false` | The default for new LANs: show who gave which rating. You can change it per LAN. |
 | `GUILD_ID` | none | Registers commands only for this server, instantly. Commands then work nowhere else, so leave it empty once the bot is on several servers. |
-| `STORE_LOOKUP` | `true` | Offer Steam and GOG matches for game links. Set to `false` to never contact them. |
+| `STORE_LOOKUP` | `true` | Offer Steam and GOG matches for games and links, with genre, modes and image. Set to `false` to never contact them. |
 
 ## How a LAN runs
 
-Set up a LAN with one command:
+### Setting up a LAN
+
+An admin sets up a LAN with one command, in the channel where the bot should post:
 
 ```
 /lan create name:Winter LAN suggestions_end:26.12. 20:00 lan_start:27.12. 14:00 lan_end:24:00 slot_minutes:60
@@ -97,42 +97,58 @@ This gives the following outline, and the bot posts an announcement at each chan
 
 | Phase | When | Admin | Everyone |
 |---|---|---|---|
-| 💡 Suggestion | from `/lan create` until `suggestions_end` | | `/suggest game:…`, vote with the buttons, `/ranking` |
-| 📋 Planning | until `VOTE_LEAD_MINUTES` before `lan_start` | `/pool add` (any game), `/pool remove`, `/slot edit` | `/pool show`, `/slot list` |
-| 🎮 Playing | `lan_start` to `lan_end`, in time boxes of `slot_minutes` | `/slot edit` when a game runs long | vote for the next game, rate each game afterwards, `/ratings` |
-| 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` reads the feedback | rate the LAN, write feedback, rate missed games, `/ratings` |
+| 💡 Suggestion | from `/lan create` until `suggestions_end` | `/game edit`, `/game remove` | `/suggest`, vote with the buttons, `/ranking` |
+| 📋 Planning | until `VOTE_LEAD_MINUTES` before `lan_start` | `/pool add`, `/pool remove`, `/slot …` | `/pool show`, `/slot list` |
+| 🎮 Playing | `lan_start` to `lan_end`, in time boxes of `slot_minutes` | `/slot edit` when a game runs long | vote for the next game, rate each game, `/ratings` |
+| 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` | rate the LAN, write feedback, rate missed games |
 
-All the times are optional:
+- **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
+- **All times are optional.** If a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`. These commands also work before the planned time.
+- **Time boxes:** `lan_start`, `lan_end` and `slot_minutes` split the LAN into time boxes, e.g. 14:00 to 24:00 in 1-hour boxes. If the time doesn't divide evenly, the last box is shorter.
+- **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`) and changes only what you give it. New times or box lengths rebuild the time boxes until playing starts. The channel can't be changed, because the messages already posted stay where they are.
+- **Status:** `/lan status` shows the outline and where the LAN stands. `/lan list` lists this server's LANs.
+- **Time formats:** `2026-12-27 14:00`, `27.12.2026 14:00` or `27.12. 14:00`. An end can also be just `17:00`, which means the next day if it's before the start, or `24:00` for midnight.
 
-- **Missing times:** if a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`.
-- **Switching early:** these commands also work before the planned time.
-- **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`) and changes only what you give it. The channel can't be changed, because the messages already posted stay where they are.
-- **Seeing the outline:** `/lan status` shows the outline and where the LAN stands.
-- **If the LAN can't start on time** because the pool is empty or there are no time boxes, the bot posts a warning once and waits for `/lan start`.
+### 1. 💡 Suggestion
 
-**Time boxes:**
+- **Suggesting:** `/suggest game:… [link:…] [players:…]` posts a card for the game with vote buttons. The game name autocompletes from games already suggested and from earlier LANs, which avoids duplicates, and below them from 🛒 Steam and GOG. Suggesting a game that's already on the list replies with a link to its card instead.
+- **Game details:** picking a Steam or GOG match, or giving a Steam/GOG link, fills in the official name, the store link, the genre, how it can be played together (LAN, Online, Split screen, Co-op, PvP) and an image for the card. The store image is downloaded once and kept in `data/images/`. Steam and GOG don't say how many players a game supports, so `players` is entered by hand. The ranking, pool and live vote show the genre, LAN support and players next to each game.
+- **Links:** the optional link says where to get the game. Its autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot only contacts Steam's and GOG's own addresses, and only downloads images from their image servers.
+- **Voting:** 👍 and 👎 under each card. Clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game.
+- **Vetoes:** ⛔ is a strong vote against. Each player has `VETO_LIMIT` vetoes per LAN (2 by default), and `VETO_THRESHOLD` vetoes (1 by default) knock a game out.
+- **Earlier ratings:** a game rated at earlier LANs shows those ratings on its card.
+- **Fixing games:** `/game edit` renames a game or changes its link or players, and updates its card. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both during this phase; admins can do it at any time.
+- **Ranking:** `/ranking` lists the games by score (👍 − 👎), with vetoed games at the end.
 
-- **Creating them:** a `lan_start`, `lan_end` or `slot_minutes` given to `/lan create` or `/lan edit` splits the LAN into time boxes, replacing the existing ones. This works until playing starts. If the time doesn't divide evenly, the last box is shorter. Changing only `suggestions_end` leaves the boxes alone.
-- `/slot edit number:3 end:16:30` changes one box. By default (`shift_following:true`) every later box moves by the same amount. Give `start` alone to move a box and keep its length. During the LAN, a running game can only have its end changed.
-- `/slot add start:… [end]` adds a box. Without `end`, it lasts the LAN's box length.
-- `/slot remove number:…` removes a box, which leaves a break.
-- `/slot list` shows the schedule.
+### 2. 📋 Planning
 
-Times can be written as `2026-12-27 14:00`, `27.12.2026 14:00` or `27.12. 14:00`. An end can also be just `17:00`, which means the next day if it's before the start, or `24:00` for midnight.
+- **The pool:** when planning starts, the pool is filled with games that aren't vetoed and have a score of 0 or more, best first, up to `POOL_SIZE`. Only pool games can be voted on during the LAN.
+- **Adjusting the pool:** admins use `/pool add` and `/pool remove`. `/pool add` takes any game, also one nobody suggested, with an optional link. `/pool show` shows the pool with scores and earlier ratings.
+- **The schedule:** `/slot list` shows the time boxes. Admins change them with:
+  - `/slot edit number:3 end:16:30` changes one box. By default (`shift_following:true`) every later box moves by the same amount. Give `start` alone to move a box and keep its length.
+  - `/slot add start:… [end]` adds a box. Without `end`, it lasts the LAN's box length.
+  - `/slot remove number:…` removes a box, which leaves a break.
+- **Starting:** the playing phase starts `VOTE_LEAD_MINUTES` before the LAN, so the vote for the first game is open in time. If the pool is empty or there are no time boxes, the bot posts a warning once and waits for `/lan start`.
 
-How each phase works:
+### 3. 🎮 Playing
 
-- **Pre-LAN voting:** clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game.
-- **Building the pool:** when planning starts, the pool is filled with games that aren't vetoed and have a score (👍 − 👎) of 0 or more, best first, up to `POOL_SIZE`.
-- **Live vote:** the vote for the first time box opens when the playing phase starts. Each later vote opens `VOTE_LEAD_MINUTES` before the current time box ends, right after the rating for the current game is posted. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins.
-- **Ratings:** each rating can be changed until feedback closes, `FEEDBACK_DAYS` after the LAN ends. The end summary links to every game's rating message. Ratings are anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone.
-- **Feedback:** after the LAN, the bot posts a feedback message with 1–5 ⭐ for the whole LAN and a **Write feedback** button that opens a form of up to 1000 characters. Admins read it with `/lan feedback`. Written feedback is anonymous unless `ratings_public` is on.
-- **Links:** `/suggest`, `/pool add` and `/game edit` take an optional link. The link autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. A game keeps its link from earlier LANs on the same server. To change or remove a link, use `/game edit`. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot never opens these links itself.
-- **Duplicates:** `/suggest` autocompletes from known games. Suggesting a game that's already on the list replies with a link to its suggestion so you can vote there instead.
-- **Fixing games:** `/game edit` renames a game or changes its link, and updates its card and an open live vote. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both while suggestions are open; admins can do it at any time. A game that has already been picked for a time box can be renamed but not removed.
-- **Other commands:** `/lan status` and `/lan list`.
+- **Live vote:** the vote for the first time box opens when the playing phase starts. The vote message has a button for each pool game not played yet, with earlier ratings next to the names. Each player has one vote; clicking it again removes it.
+- **Winner:** when a time box starts, the vote closes and the bot announces the game, with its link. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins. No game is played twice.
+- **Rate, then vote:** `VOTE_LEAD_MINUTES` before a time box ends, the bot first posts the rating for the current game (1–5 ⭐), then opens the vote for the next box.
+- **Ratings:** anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far.
+- **When a game runs long:** `/slot edit` changes the end of the running box, and the later boxes shift with it.
+- **Restarts are fine:** the bot keeps its state in the database and catches up on any time boxes it missed.
 
-The bot keeps its state in the database, so a restart in the middle of a LAN is fine. It catches up on any time boxes it missed.
+### 4. 🏁 Ended
+
+- **End of the LAN:** `RATING_GRACE_MINUTES` after the last game, or with `/lan end`, the bot posts a summary of all games and their ratings.
+- **Missed games:** the summary links to every game's rating message, so players can rate games they missed for `FEEDBACK_DAYS` (7 by default).
+- **Feedback:** the bot posts a feedback message with 1–5 ⭐ for the whole LAN and a **Write feedback** button that opens a form of up to 1000 characters. Admins read it with `/lan feedback`. Written feedback is anonymous unless `ratings_public` is on.
+
+### Across LANs and servers
+
+- **Carry-over:** each LAN is its own session, but ratings and game details (link, genre, modes, image, players) carry over. A game rated at earlier LANs shows its average when it's suggested again: on its card, in the ranking, in the pool and in the live vote.
+- **Several servers:** each server's LANs, games, votes, ratings and feedback are kept apart. Carry-over only happens within the same server.
 
 ## Development
 
@@ -149,6 +165,7 @@ The code is split into these modules:
 - `lanbot/commands.py`: the slash commands
 - `lanbot/render.py`: the messages
 - `lanbot/stores.py`: the Steam and GOG lookup
+- `lanbot/images.py`: the game image cache
 
 ## License
 

@@ -663,7 +663,7 @@ def test_rename_onto_another_game_is_refused(conn, session):
 
 def test_edit_needs_something_to_change(conn, session):
     service.suggest(conn, session, ALICE, "Quake")
-    with pytest.raises(UserError, match="Give a new name"):
+    with pytest.raises(UserError, match="Give something to change"):
         service.edit_game(conn, session, "Quake", ALICE, False)
 
 

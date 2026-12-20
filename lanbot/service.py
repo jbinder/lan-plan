@@ -9,7 +9,7 @@ from __future__ import annotations
 import random
 import re
 import sqlite3
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from enum import Enum
 from urllib.parse import urlsplit
 
@@ -81,6 +81,14 @@ class Game:
     message_id: int | None
     in_pool: bool
     link: str | None = None
+    genres: str | None = None
+    modes: str | None = None
+    image_url: str | None = None
+    max_players: int | None = None
+
+    @property
+    def details(self) -> Details:
+        return Details(self.link, self.genres, self.modes, self.image_url, self.max_players)
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Game:
@@ -92,7 +100,31 @@ class Game:
             message_id=row["message_id"],
             in_pool=bool(row["in_pool"]),
             link=row["link"],
+            genres=row["genres"],
+            modes=row["modes"],
+            image_url=row["image_url"],
+            max_players=row["max_players"],
         )
+
+
+@dataclass(frozen=True)
+class Details:
+    """What is known about a game besides its name. None means unknown."""
+
+    link: str | None = None
+    genres: str | None = None  # "Strategy, Shooter"
+    modes: str | None = None  # "LAN, Online, Co-op"
+    image_url: str | None = None
+    max_players: int | None = None
+
+    def or_else(self, other: Details | None) -> Details:
+        """Each value from here, or from `other` where this one has none."""
+        if other is None:
+            return self
+        return Details(*(getattr(self, f.name) or getattr(other, f.name) for f in fields(self)))
+
+
+DETAIL_COLUMNS = tuple(f.name for f in fields(Details))
 
 
 @dataclass(frozen=True)
@@ -190,6 +222,45 @@ def clean_link(text: str | None) -> str | None:
     ):
         raise UserError("The link must be a web address starting with https://.")
     return text
+
+
+MAX_PLAYERS = 999
+MAX_INFO_LENGTH = 100
+# Game images are only taken from the stores' own image servers.
+IMAGE_HOSTS = ("steamstatic.com", "akamaihd.net", "gog-statics.com")
+
+
+def clean_image_url(url: str | None) -> str | None:
+    if not url:
+        return None
+    parts = urlsplit(url)
+    host = parts.hostname or ""
+    if parts.scheme != "https" or "@" in parts.netloc or len(url) > MAX_LINK_LENGTH:
+        return None
+    if not any(host == h or host.endswith("." + h) for h in IMAGE_HOSTS):
+        return None
+    return url
+
+
+def clean_details(details: Details | None) -> Details:
+    """Check everything that comes from players or stores before it's saved."""
+    if details is None:
+        return Details()
+    players = details.max_players
+    if players is not None and not 1 <= players <= MAX_PLAYERS:
+        raise UserError(f"Players must be between 1 and {MAX_PLAYERS}.")
+
+    def info(text: str | None) -> str | None:
+        text = " ".join((text or "").split())[:MAX_INFO_LENGTH]
+        return text or None
+
+    return Details(
+        link=clean_link(details.link),
+        genres=info(details.genres),
+        modes=info(details.modes),
+        image_url=clean_image_url(details.image_url),
+        max_players=players,
+    )
 
 
 def require_phase(session: Session, *phases: Phase) -> None:
@@ -293,34 +364,62 @@ def find_game(conn: sqlite3.Connection, session: Session, name: str) -> Game | N
     return Game.from_row(row) if row else None
 
 
-def earlier_link(conn: sqlite3.Connection, session: Session, name: str) -> str | None:
-    """The newest link this game had at an earlier LAN on this server."""
-    row = conn.execute(
-        "SELECT g.link FROM games g JOIN sessions s ON s.id = g.session_id"
-        " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ? AND g.link IS NOT NULL"
-        " ORDER BY g.id DESC LIMIT 1",
+def earlier_details(conn: sqlite3.Connection, session: Session, name: str) -> Details:
+    """What earlier LANs on this server knew about this game, newest first."""
+    known = Details()
+    for row in conn.execute(
+        "SELECT g.* FROM games g JOIN sessions s ON s.id = g.session_id"
+        " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ? ORDER BY g.id DESC",
         (session.guild_id, session.id, normalize(name)),
-    ).fetchone()
-    return row["link"] if row else None
+    ):
+        known = known.or_else(Game.from_row(row).details)
+    return known
+
+
+def _insert_game(
+    conn: sqlite3.Connection,
+    session: Session,
+    user_id: int,
+    name: str,
+    details: Details,
+    in_pool: bool,
+) -> Game:
+    details = details.or_else(earlier_details(conn, session, name))
+    columns = ", ".join(DETAIL_COLUMNS)
+    cur = conn.execute(
+        f"INSERT INTO games (session_id, name, norm_name, suggested_by, in_pool, {columns})"
+        f" VALUES (?, ?, ?, ?, ?{', ?' * len(DETAIL_COLUMNS)})",
+        (session.id, name, normalize(name), user_id, int(in_pool),
+         *(getattr(details, c) for c in DETAIL_COLUMNS)),
+    )
+    return get_game(conn, cur.lastrowid)
+
+
+def _update_details(conn: sqlite3.Connection, game: Game, details: Details) -> None:
+    """Set the values given; keep the others."""
+    given = {c: getattr(details, c) for c in DETAIL_COLUMNS if getattr(details, c) is not None}
+    if given:
+        assignments = ", ".join(f"{c} = ?" for c in given)
+        conn.execute(f"UPDATE games SET {assignments} WHERE id = ?", (*given.values(), game.id))
 
 
 def suggest(
-    conn: sqlite3.Connection, session: Session, user_id: int, name: str, link: str | None = None
+    conn: sqlite3.Connection,
+    session: Session,
+    user_id: int,
+    name: str,
+    details: Details | None = None,
 ) -> Game:
-    """Suggest a game. Without a link, the one from an earlier LAN is reused."""
+    """Suggest a game. What isn't given is taken from earlier LANs, if they knew it."""
     require_phase(session, Phase.SUGGEST)
     name = clean_name(name)
-    link = clean_link(link) or earlier_link(conn, session, name)
+    details = clean_details(details)
     if find_game(conn, session, name) is not None:
         raise UserError(f"**{name}** has already been suggested.")
     try:
-        cur = conn.execute(
-            "INSERT INTO games (session_id, name, norm_name, suggested_by, link) VALUES (?, ?, ?, ?, ?)",
-            (session.id, name, normalize(name), user_id, link),
-        )
+        return _insert_game(conn, session, user_id, name, details, in_pool=False)
     except sqlite3.IntegrityError as exc:  # suggested at the same moment by someone else
         raise UserError(f"**{name}** has already been suggested.") from exc
-    return get_game(conn, cur.lastrowid)
 
 
 def set_game_message(conn: sqlite3.Connection, game_id: int, message_id: int) -> None:
@@ -435,27 +534,22 @@ def pool_add(
     user_id: int,
     name: str,
     pool_size: int,
-    link: str | None = None,
+    details: Details | None = None,
 ) -> Game:
-    """Add a game to the pool. A link given here replaces the game's link."""
+    """Add a game to the pool. Details given here replace the game's own."""
     require_phase(session, Phase.PLANNING)
     name = clean_name(name)
-    link = clean_link(link)
+    details = clean_details(details)
     if len(pool(conn, session)) >= pool_size:
         raise UserError(f"The pool is full ({pool_size} games). Remove one first.")
     game = find_game(conn, session, name)
     if game is None:
-        cur = conn.execute(
-            "INSERT INTO games (session_id, name, norm_name, suggested_by, in_pool, link)"
-            " VALUES (?, ?, ?, ?, 1, ?)",
-            (session.id, name, normalize(name), user_id, link or earlier_link(conn, session, name)),
-        )
-        return get_game(conn, cur.lastrowid)
+        return _insert_game(conn, session, user_id, name, details, in_pool=True)
     if game.in_pool:
         raise UserError(f"**{game.name}** is already in the pool.")
-    conn.execute(
-        "UPDATE games SET in_pool = 1, link = COALESCE(?, link) WHERE id = ?", (link, game.id)
-    )
+    with transaction(conn):
+        conn.execute("UPDATE games SET in_pool = 1 WHERE id = ?", (game.id,))
+        _update_details(conn, game, details)
     return get_game(conn, game.id)
 
 
@@ -483,17 +577,21 @@ def edit_game(
     user_id: int,
     is_admin: bool,
     new_name: str | None = None,
-    link: str | None = None,
+    details: Details | None = None,
     remove_link: bool = False,
+    remove_players: bool = False,
 ) -> Game:
-    """Rename a game or change where to get it."""
+    """Rename a game or change its details. Values not given stay as they are."""
     require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
     game = _game_of_lan(conn, session, name)
     _require_game_editor(session, game, user_id, is_admin)
-    if new_name is None and link is None and not remove_link:
-        raise UserError("Give a new name, a link, or remove_link.")
-    if link is not None and remove_link:
+    details = clean_details(details)
+    if new_name is None and details == Details() and not remove_link and not remove_players:
+        raise UserError("Give something to change: a new name, a link, players, or what to remove.")
+    if details.link is not None and remove_link:
         raise UserError("Give a link or remove_link, not both.")
+    if details.max_players is not None and remove_players:
+        raise UserError("Give players or remove_players, not both.")
     with transaction(conn):
         if new_name is not None:
             new_name = clean_name(new_name)
@@ -504,8 +602,11 @@ def edit_game(
                 "UPDATE games SET name = ?, norm_name = ? WHERE id = ?",
                 (new_name, normalize(new_name), game.id),
             )
-        if link is not None or remove_link:
-            conn.execute("UPDATE games SET link = ? WHERE id = ?", (clean_link(link), game.id))
+        _update_details(conn, game, details)
+        if remove_link:
+            conn.execute("UPDATE games SET link = NULL WHERE id = ?", (game.id,))
+        if remove_players:
+            conn.execute("UPDATE games SET max_players = NULL WHERE id = ?", (game.id,))
     return get_game(conn, game.id)
 
 

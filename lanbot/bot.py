@@ -5,6 +5,7 @@ from __future__ import annotations
 import logging
 import sqlite3
 import time
+from pathlib import Path
 
 import discord
 from discord import app_commands
@@ -14,6 +15,7 @@ from . import render, service
 from .components import ALL_DYNAMIC_ITEMS, FeedbackModal
 from .config import Config
 from .service import Session, Slot, UserError
+from .images import ImageCache
 from .stores import StoreSearch
 
 log = logging.getLogger(__name__)
@@ -31,6 +33,7 @@ class LanBot(discord.Client):
         self.config = config
         self.conn = conn
         self.stores = StoreSearch() if config.store_lookup else None
+        self.images = ImageCache(Path(config.db_path).parent / "images")
         self.tree = app_commands.CommandTree(self)
         self.tree.on_error = self.on_app_command_error
 
@@ -54,6 +57,7 @@ class LanBot(discord.Client):
     async def close(self) -> None:
         if self.stores is not None:
             await self.stores.close()
+        await self.images.close()
         await super().close()
 
     async def on_ready(self) -> None:
@@ -106,8 +110,11 @@ class LanBot(discord.Client):
             confirmation = service.cast_vote(
                 self.conn, game, interaction.user.id, kind, self.config.veto_limit
             )
-            embed, view = self.render_suggestion(session, game)
-            await interaction.response.edit_message(embed=embed, view=view)
+            attach = interaction.app_permissions.attach_files
+            embed, view = self.render_suggestion(session, game, attach)
+            await interaction.response.edit_message(
+                embed=embed, view=view, **self.keep_image(game, interaction.message, attach)
+            )
             await interaction.followup.send(confirmation, ephemeral=True)
 
         await self._button(interaction, run)
@@ -192,7 +199,7 @@ class LanBot(discord.Client):
 
     # --- rendering helpers ------------------------------------------------
 
-    def render_suggestion(self, session: Session, game: service.Game):  # noqa: ANN201
+    def render_suggestion(self, session: Session, game: service.Game, attach: bool = False):  # noqa: ANN201
         tally = service.tally(self.conn, game.id)
         history = service.rating_history(self.conn, session.guild_id, game.name, session.id)  # per LAN
         return render.suggestion(
@@ -201,7 +208,33 @@ class LanBot(discord.Client):
             vetoed=tally.veto >= self.config.veto_threshold,
             voting_open=session.phase is service.Phase.SUGGEST,
             history=history,
+            image=self.image_ref(game, attach),
         )
+
+    # --- game images ------------------------------------------------------
+    # A cached image is sent along as an attachment and shown with attachment://.
+    # Without a cached copy, or without the Attach Files permission, the store's
+    # image link is used directly.
+
+    async def can_attach(self, session: Session) -> bool:
+        channel = await self.channel_for(session)
+        guild = getattr(channel, "guild", None)
+        return bool(guild and channel.permissions_for(guild.me).attach_files)
+
+    def image_ref(self, game: service.Game, attach: bool) -> str | None:
+        path = self.images.cached(game.image_url) if attach else None
+        return f"attachment://{path.name}" if path else game.image_url
+
+    def image_files(self, game: service.Game, attach: bool) -> list[discord.File]:
+        path = self.images.cached(game.image_url) if attach else None
+        return [discord.File(path, filename=path.name)] if path else []
+
+    def keep_image(self, game: service.Game, message: discord.Message | None, attach: bool) -> dict:
+        """Upload the image again only if the message doesn't have it yet."""
+        files = self.image_files(game, attach)
+        if message is not None and [a.filename for a in message.attachments] == [f.filename for f in files]:
+            return {}
+        return {"attachments": files}
 
     def render_open_vote(self, session: Session, slot: Slot):  # noqa: ANN201
         return render.slot_vote(
@@ -316,8 +349,11 @@ class LanBot(discord.Client):
     async def refresh_game(self, session: Session, game: service.Game) -> None:
         """Show a changed game on its suggestion card and in an open live vote."""
         if game.message_id:
-            embed, view = self.render_suggestion(session, game)
-            await self.edit_message(session, game.message_id, embed=embed, view=view)
+            attach = await self.can_attach(session)
+            embed, view = self.render_suggestion(session, game, attach)
+            await self.edit_message(
+                session, game.message_id, embed=embed, view=view, attachments=self.image_files(game, attach)
+            )
         await self.refresh_open_votes(session)
 
     async def forget_game(self, session: Session, game: service.Game) -> None:
@@ -426,7 +462,15 @@ class LanBot(discord.Client):
                         number, slot, options, counts, service.past_ratings(self.conn, session), winner
                     )
                     await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
-                await channel.send(render.announcement(number, slot, winner))
+                card = None
+                if winner is not None:
+                    attach = await self.can_attach(session)
+                    await self.images.fetch(winner.image_url)
+                    card = render.now_playing(winner, self.image_ref(winner, attach))
+                await channel.send(
+                    render.announcement(number, slot, winner),
+                    **({"embed": card, "files": self.image_files(winner, attach)} if card else {}),
+                )
             elif action.kind == "open_vote":
                 options = service.candidates(self.conn, session)
                 embed, view = render.slot_vote(

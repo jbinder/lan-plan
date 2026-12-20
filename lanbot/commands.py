@@ -13,9 +13,11 @@ from .service import Phase, UserError
 from .timeparse import parse_end, parse_start
 
 LINK_HELP = "Where to get it: pick a Steam/GOG match or paste any link."
+PLAYERS_HELP = "Most players who can play together"
 
 # Module level: discord.py resolves command annotations in the module's globals.
 SlotMinutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, 1440]
+Players = app_commands.Range[int, 1, service.MAX_PLAYERS]
 
 
 def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a cycle
@@ -248,22 +250,80 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     # --- suggestions ------------------------------------------------------
 
+    def is_url(text: str) -> bool:
+        return text.strip().casefold().startswith(("http://", "https://"))
+
+    async def lookup(
+        game: str | None, link: str | None, players: int | None = None
+    ) -> tuple[str | None, service.Details]:
+        """The game's name and details, using Steam/GOG where a store link is involved.
+
+        A pick from the game autocomplete carries only the store link, so the name
+        comes from the store. A Steam or GOG link under `link` brings genres, modes
+        and image along.
+        """
+        hit = None
+        if game is not None and is_url(game):
+            hit = await bot.stores.resolve(game) if bot.stores is not None else None
+            if hit is None:
+                raise UserError(
+                    "I couldn't look that link up. Type the game's name instead, and put the link under `link`."
+                )
+            game = hit.title
+        elif link and bot.stores is not None:
+            hit = await bot.stores.resolve(link)  # None for other sites, which is fine
+        details = service.Details(link=link or (hit.url if hit else None), max_players=players)
+        if hit is not None:
+            details = service.Details(
+                link=details.link, genres=hit.genres, modes=hit.modes,
+                image_url=hit.image_url, max_players=players,
+            )
+        return game, details
+
+    async def game_choices(
+        session: service.Session, current: str, skip: set[str] = frozenset(), label_taken: bool = True
+    ) -> list[app_commands.Choice[str]]:
+        """Known games of this server first, then matches from Steam and GOG."""
+        known = [
+            (name, taken) for name, taken in service.name_suggestions(conn, session, current, limit=50)
+            if service.normalize(name) not in skip
+        ]
+        result = [
+            app_commands.Choice(name=f"{name} (already suggested)" if taken and label_taken else name, value=name)
+            for name, taken in known[:15]
+        ]
+        typed = current.strip()
+        if bot.stores is not None and len(typed) >= 3 and not is_url(typed):
+            names = {service.normalize(name) for name, _ in known} | set(skip)
+            for hit in await bot.stores.search(typed):
+                if service.normalize(hit.title) not in names and len(hit.url) <= 100:
+                    result.append(app_commands.Choice(name=f"🛒 {hit.store} · {hit.title}"[:100], value=hit.url))
+        return result[:25]
+
     @bot.tree.command(name="suggest", description="Suggest a game for the LAN")
-    @app_commands.describe(game="Name of the game", link=LINK_HELP)
+    @app_commands.describe(
+        game="Name of the game, or pick a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP
+    )
     @app_commands.guild_only()
-    async def suggest(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
+    async def suggest(
+        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None
+    ) -> None:
         session = session_of(interaction)
+        service.require_phase(session, Phase.SUGGEST)
+        await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
+        game, details = await lookup(game, link, players)
         existing = service.find_game(conn, session, game)
         if existing is not None and existing.message_id and session.phase is Phase.SUGGEST:
             raise UserError(
                 f"**{existing.name}** has already been suggested. Vote for it here: "
                 f"{render.message_link(session, existing.message_id)}"
             )
-        new_game = service.suggest(conn, session, interaction.user.id, game, link)
-        await interaction.response.defer(ephemeral=True)
-        embed, view = bot.render_suggestion(session, new_game)
+        new_game = service.suggest(conn, session, interaction.user.id, game, details)
+        await bot.images.fetch(new_game.image_url)
+        attach = await bot.can_attach(session)
+        embed, view = bot.render_suggestion(session, new_game, attach)
         try:
-            message = await post(session, embed=embed, view=view)
+            message = await post(session, embed=embed, view=view, files=bot.image_files(new_game, attach))
         except Exception:  # no message to vote on, so no suggestion either
             conn.execute("DELETE FROM games WHERE id = ?", (new_game.id,))
             raise
@@ -275,10 +335,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         session = service.open_session(conn, interaction.guild_id)
         if session is None:
             return []
-        return [
-            app_commands.Choice(name=f"{name} (already suggested)" if taken else name, value=name)
-            for name, taken in service.name_suggestions(conn, session, current)
-        ]
+        return await game_choices(session, current)
 
     async def link_choices(interaction: discord.Interaction, current: str):  # noqa: ANN202
         """Where to get the game typed in the `game` option: earlier link, Steam, GOG."""
@@ -289,9 +346,11 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         if typed.casefold().startswith(("http://", "https://")):
             return [app_commands.Choice(name=typed[:100], value=typed)] if len(typed) <= 100 else []
         name = str(getattr(interaction.namespace, "game", "") or "").strip()
+        if is_url(name):  # a Steam/GOG pick brings its own link
+            return []
         found: list[tuple[str, str]] = []
         game = service.find_game(conn, session, name) if name else None
-        known = (game.link if game else None) or (service.earlier_link(conn, session, name) if name else None)
+        known = (game.link if game else None) or (service.earlier_details(conn, session, name).link if name else None)
         if known:
             found.append((f"Current: {render.store_name(known)} · {known}", known))
         if bot.stores is not None:
@@ -311,27 +370,34 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         name="game", description="Change or remove a game of this LAN", guild_only=True
     )
 
-    @game_group.command(name="edit", description="Rename a game or change its link (who suggested it, or admins)")
+    @game_group.command(name="edit", description="Rename a game or change its link or players (who suggested it, or admins)")
     @app_commands.describe(
         game="A game of this LAN",
         name="New name",
-        link=LINK_HELP,
+        link="Where to get it. A Steam/GOG link also fills in genre, modes and image.",
+        players=PLAYERS_HELP,
         remove_link="Remove the game's link",
+        remove_players="Remove the number of players",
     )
     async def game_edit(
         interaction: discord.Interaction,
         game: str,
         name: str | None = None,
         link: str | None = None,
+        players: Players | None = None,
         remove_link: bool = False,
+        remove_players: bool = False,
     ) -> None:
         session = session_of(interaction)
+        await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
+        _, details = await lookup(None, link, players)
         changed = service.edit_game(
             conn, session, game, interaction.user.id, is_admin(interaction),
-            new_name=name, link=link, remove_link=remove_link,
+            new_name=name, details=details, remove_link=remove_link, remove_players=remove_players,
         )
-        where = render.get_it(changed) if changed.link else "no link"
-        await interaction.response.send_message(f"✏️ **{changed.name}**: {where}", ephemeral=True)
+        await bot.images.fetch(changed.image_url)
+        summary = " · ".join(p for p in (render.get_it(changed), render.details_line(changed)) if p)
+        await interaction.followup.send(f"✏️ **{changed.name}**" + (f": {summary}" if summary else ""), ephemeral=True)
         await bot.refresh_game(session, changed)
 
     @game_group.command(name="remove", description="Delete a game and its votes (who suggested it, or admins)")
@@ -378,12 +444,19 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         await interaction.response.send_message(embed=bot.pool_embed(session_of(interaction)), ephemeral=True)
 
     @pool.command(name="add", description="Add any game to the pool, suggested or not (planning phase)")
-    @app_commands.describe(game="A suggested game, or any other game", link=LINK_HELP)
-    async def pool_add(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
+    @app_commands.describe(
+        game="A suggested game, any other game, or a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP
+    )
+    async def pool_add(
+        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None
+    ) -> None:
         require_admin(interaction)
         session = session_of(interaction)
-        added = service.pool_add(conn, session, interaction.user.id, game, config.pool_size, link)
-        await interaction.response.send_message(
+        service.require_phase(session, Phase.PLANNING)
+        await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
+        game, details = await lookup(game, link, players)
+        added = service.pool_add(conn, session, interaction.user.id, game, config.pool_size, details)
+        await interaction.followup.send(
             f"Added **{added.name}** to the pool.", embed=bot.pool_embed(session), ephemeral=True
         )
 
@@ -407,13 +480,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         if session is None:
             return []
         in_pool = {service.normalize(g.name) for g in service.pool(conn, session)}
-        return choices(
-            [
-                name for name, _ in service.name_suggestions(conn, session, current, limit=50)
-                if service.normalize(name) not in in_pool
-            ],
-            current,
-        )
+        return await game_choices(session, current, skip=in_pool, label_taken=False)
 
     pool_add.autocomplete("link")(link_choices)
 

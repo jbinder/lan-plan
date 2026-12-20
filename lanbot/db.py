@@ -38,6 +38,10 @@ CREATE TABLE IF NOT EXISTS games (
     message_id   INTEGER,
     in_pool      INTEGER NOT NULL DEFAULT 0,
     link         TEXT,
+    genres       TEXT,
+    modes        TEXT,
+    image_url    TEXT,
+    max_players  INTEGER,
     UNIQUE (session_id, norm_name)
 );
 
@@ -105,6 +109,10 @@ _ADDED_COLUMNS = [
     ("sessions", "start_warned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "ended_at", "INTEGER"),
     ("games", "link", "TEXT"),
+    ("games", "genres", "TEXT"),
+    ("games", "modes", "TEXT"),
+    ("games", "image_url", "TEXT"),
+    ("games", "max_players", "INTEGER"),
 ]
 
 
