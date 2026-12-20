@@ -106,7 +106,7 @@ All the times are optional:
 
 - **Missing times:** if a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`.
 - **Switching early:** these commands also work before the planned time.
-- **Changing things later:** `/lan edit` takes the same options as `/lan create`, plus `ratings_public`. It changes only what you give it.
+- **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`) and changes only what you give it. The channel can't be changed, because the messages already posted stay where they are.
 - **Seeing the outline:** `/lan status` shows the outline and where the LAN stands.
 - **If the LAN can't start on time** because the pool is empty or there are no time boxes, the bot posts a warning once and waits for `/lan start`.
 
@@ -127,8 +127,9 @@ How each phase works:
 - **Live vote:** the vote for the first time box opens when the playing phase starts. Each later vote opens `VOTE_LEAD_MINUTES` before the current time box ends, right after the rating for the current game is posted. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins.
 - **Ratings:** each rating can be changed until feedback closes, `FEEDBACK_DAYS` after the LAN ends. The end summary links to every game's rating message. Ratings are anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone.
 - **Feedback:** after the LAN, the bot posts a feedback message with 1–5 ⭐ for the whole LAN and a **Write feedback** button that opens a form of up to 1000 characters. Admins read it with `/lan feedback`. Written feedback is anonymous unless `ratings_public` is on.
-- **Links:** `/suggest`, `/pool add` and `/link` take an optional link. The link autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. A game keeps its link from earlier LANs on the same server. Whoever suggested a game, or an admin, can change or remove its link with `/link`. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot never opens these links itself.
+- **Links:** `/suggest`, `/pool add` and `/game edit` take an optional link. The link autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. A game keeps its link from earlier LANs on the same server. To change or remove a link, use `/game edit`. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot never opens these links itself.
 - **Duplicates:** `/suggest` autocompletes from known games. Suggesting a game that's already on the list replies with a link to its suggestion so you can vote there instead.
+- **Fixing games:** `/game edit` renames a game or changes its link, and updates its card and an open live vote. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both while suggestions are open; admins can do it at any time. A game that has already been picked for a time box can be renamed but not removed.
 - **Other commands:** `/lan status` and `/lan list`.
 
 The bot keeps its state in the database, so a restart in the middle of a LAN is fine. It catches up on any time boxes it missed.

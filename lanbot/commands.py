@@ -139,13 +139,15 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         )
         await bot.tick()
 
-    @lan.command(name="edit", description="Change the current LAN: its times, time box length or rating visibility")
+    @lan.command(name="edit", description="Change the current LAN: name, times, time box length or rating visibility")
     @app_commands.describe(
+        name="New name of the LAN",
         ratings_public="Show who gave which rating",
         **OUTLINE_HELP,
     )
     async def lan_edit(
         interaction: discord.Interaction,
+        name: str | None = None,
         suggestions_end: str | None = None,
         lan_start: str | None = None,
         lan_end: str | None = None,
@@ -155,18 +157,25 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         require_admin(interaction)
         session = session_of(interaction)
         times = parse_outline(session, suggestions_end, lan_start, lan_end)
-        if not times and not slot_minutes and ratings_public is None:
+        if not times and not slot_minutes and ratings_public is None and name is None:
             raise UserError("Give at least one thing to change. `/lan status` shows the current values.")
+        old_name = session.name
+        if name is not None:
+            service.clean_lan_name(name)  # check before changing anything
         if times or slot_minutes:
             session = service.set_outline(
                 conn, session, int(time.time()), config.slot_minutes, slot_minutes=slot_minutes, **times
             )
         if ratings_public is not None:
             session = service.set_ratings_public(conn, session, ratings_public)
+        if name is not None:
+            session = service.rename_session(conn, session, name)
         embeds = [bot.outline_embed(session)]
         if (lan_start or lan_end or slot_minutes) and service.slots(conn, session):
             embeds.append(bot.schedule_embed(session))
         changes = []
+        if name is not None:
+            changes.append(f"renamed from {discord.utils.escape_markdown(old_name)}")
         if times or slot_minutes:
             changes.append("the outline")
         if ratings_public is not None:
@@ -298,20 +307,42 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     suggest.autocomplete("link")(link_choices)
 
-    @bot.tree.command(name="link", description="Set or remove where to get a game (who suggested it, or admins)")
-    @app_commands.describe(game="A game of this LAN", link=LINK_HELP + " Leave empty to remove it.")
-    @app_commands.guild_only()
-    async def link_cmd(interaction: discord.Interaction, game: str, link: str | None = None) -> None:
-        session = session_of(interaction)
-        changed = service.set_link(conn, session, game, link, interaction.user.id, is_admin(interaction))
-        if changed.message_id:
-            embed, view = bot.render_suggestion(session, changed)
-            await bot.edit_message(session, changed.message_id, embed=embed, view=view)
-        text = f"**{changed.name}**: {render.get_it(changed)}" if changed.link else f"Removed the link of **{changed.name}**."
-        await interaction.response.send_message(text, ephemeral=True)
+    game_group = app_commands.Group(
+        name="game", description="Change or remove a game of this LAN", guild_only=True
+    )
 
-    @link_cmd.autocomplete("game")
-    async def link_game_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
+    @game_group.command(name="edit", description="Rename a game or change its link (who suggested it, or admins)")
+    @app_commands.describe(
+        game="A game of this LAN",
+        name="New name",
+        link=LINK_HELP,
+        remove_link="Remove the game's link",
+    )
+    async def game_edit(
+        interaction: discord.Interaction,
+        game: str,
+        name: str | None = None,
+        link: str | None = None,
+        remove_link: bool = False,
+    ) -> None:
+        session = session_of(interaction)
+        changed = service.edit_game(
+            conn, session, game, interaction.user.id, is_admin(interaction),
+            new_name=name, link=link, remove_link=remove_link,
+        )
+        where = render.get_it(changed) if changed.link else "no link"
+        await interaction.response.send_message(f"✏️ **{changed.name}**: {where}", ephemeral=True)
+        await bot.refresh_game(session, changed)
+
+    @game_group.command(name="remove", description="Delete a game and its votes (who suggested it, or admins)")
+    @app_commands.describe(game="A game of this LAN")
+    async def game_remove(interaction: discord.Interaction, game: str) -> None:
+        session = session_of(interaction)
+        removed = service.remove_game(conn, session, game, interaction.user.id, is_admin(interaction))
+        await interaction.response.send_message(f"🗑️ Removed **{removed.name}**.", ephemeral=True)
+        await bot.forget_game(session, removed)
+
+    async def lan_games(interaction: discord.Interaction, current: str):  # noqa: ANN202
         session = service.open_session(conn, interaction.guild_id)
         if session is None:
             return []
@@ -321,7 +352,10 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             if taken
         ][:25]
 
-    link_cmd.autocomplete("link")(link_choices)
+    game_edit.autocomplete("game")(lan_games)
+    game_remove.autocomplete("game")(lan_games)
+    game_edit.autocomplete("link")(link_choices)
+    bot.tree.add_command(game_group)
 
     @bot.tree.command(name="ranking", description="Show the suggested games, best first")
     @app_commands.guild_only()

@@ -224,6 +224,18 @@ def get_session(conn: sqlite3.Connection, session_id: int) -> Session:
     )
 
 
+def clean_lan_name(name: str) -> str:
+    name = re.sub(r"\s+", " ", name).strip()
+    if not name or len(name) > 100:
+        raise UserError("The LAN name must be 1 to 100 characters.")
+    return name
+
+
+def rename_session(conn: sqlite3.Connection, session: Session, name: str) -> Session:
+    conn.execute("UPDATE sessions SET name = ? WHERE id = ?", (clean_lan_name(name), session.id))
+    return get_session(conn, session.id)
+
+
 def create_session(
     conn: sqlite3.Connection,
     guild_id: int,
@@ -232,9 +244,7 @@ def create_session(
     ratings_public: bool,
     now: int,
 ) -> Session:
-    name = re.sub(r"\s+", " ", name).strip()
-    if not name or len(name) > 100:
-        raise UserError("The LAN name must be 1 to 100 characters.")
+    name = clean_lan_name(name)
     existing = open_session(conn, guild_id)
     if existing is not None:
         raise UserError(
@@ -449,23 +459,71 @@ def pool_add(
     return get_game(conn, game.id)
 
 
-def set_link(
-    conn: sqlite3.Connection,
-    session: Session,
-    name: str,
-    link: str | None,
-    user_id: int,
-    is_admin: bool,
-) -> Game:
-    """Set or (with no link) remove where to get a game: its suggester or an admin."""
-    require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
+def _require_game_editor(session: Session, game: Game, user_id: int, is_admin: bool) -> None:
+    """Admins can always change a game; whoever suggested it only while suggestions are open."""
+    if is_admin:
+        return
+    if game.suggested_by != user_id:
+        raise UserError(f"Only whoever suggested **{game.name}** or an admin can change it.")
+    if session.phase is not Phase.SUGGEST:
+        raise UserError("Suggestions are closed, so only admins can change games now.")
+
+
+def _game_of_lan(conn: sqlite3.Connection, session: Session, name: str) -> Game:
     game = find_game(conn, session, name)
     if game is None:
         raise UserError(f"**{clean_name(name)}** isn't part of this LAN.")
-    if not is_admin and game.suggested_by != user_id:
-        raise UserError(f"Only whoever suggested **{game.name}** or an admin can change its link.")
-    conn.execute("UPDATE games SET link = ? WHERE id = ?", (clean_link(link), game.id))
+    return game
+
+
+def edit_game(
+    conn: sqlite3.Connection,
+    session: Session,
+    name: str,
+    user_id: int,
+    is_admin: bool,
+    new_name: str | None = None,
+    link: str | None = None,
+    remove_link: bool = False,
+) -> Game:
+    """Rename a game or change where to get it."""
+    require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
+    game = _game_of_lan(conn, session, name)
+    _require_game_editor(session, game, user_id, is_admin)
+    if new_name is None and link is None and not remove_link:
+        raise UserError("Give a new name, a link, or remove_link.")
+    if link is not None and remove_link:
+        raise UserError("Give a link or remove_link, not both.")
+    with transaction(conn):
+        if new_name is not None:
+            new_name = clean_name(new_name)
+            other = find_game(conn, session, new_name)
+            if other is not None and other.id != game.id:
+                raise UserError(f"**{other.name}** is already part of this LAN.")
+            conn.execute(
+                "UPDATE games SET name = ?, norm_name = ? WHERE id = ?",
+                (new_name, normalize(new_name), game.id),
+            )
+        if link is not None or remove_link:
+            conn.execute("UPDATE games SET link = ? WHERE id = ?", (clean_link(link), game.id))
     return get_game(conn, game.id)
+
+
+def remove_game(
+    conn: sqlite3.Connection, session: Session, name: str, user_id: int, is_admin: bool
+) -> Game:
+    """Delete a game and its votes, e.g. a typo or a duplicate. Not once it's been picked."""
+    require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
+    game = _game_of_lan(conn, session, name)
+    _require_game_editor(session, game, user_id, is_admin)
+    with transaction(conn):
+        picked = conn.execute("SELECT 1 FROM slots WHERE game_id = ?", (game.id,)).fetchone()
+        if picked:
+            raise UserError(f"**{game.name}** has already been picked for a time box, so it stays.")
+        conn.execute("DELETE FROM votes WHERE game_id = ?", (game.id,))
+        conn.execute("DELETE FROM slot_votes WHERE game_id = ?", (game.id,))
+        conn.execute("DELETE FROM games WHERE id = ?", (game.id,))
+    return game
 
 
 def pool_remove(conn: sqlite3.Connection, session: Session, name: str) -> Game:

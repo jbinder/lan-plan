@@ -121,13 +121,7 @@ class LanBot(discord.Client):
                 raise UserError("This vote no longer exists.")
             session = self.session_for(interaction, slot.session_id)
             confirmation = service.cast_slot_vote(self.conn, slot_id, interaction.user.id, game_id)
-            embed, view = render.slot_vote(
-                self.slot_number(session, slot),
-                slot,
-                service.candidates(self.conn, session),
-                service.slot_vote_counts(self.conn, slot),
-                service.past_ratings(self.conn, session),
-            )
+            embed, view = self.render_open_vote(session, slot)
             await interaction.response.edit_message(embed=embed, view=view)
             await interaction.followup.send(confirmation, ephemeral=True)
 
@@ -207,6 +201,15 @@ class LanBot(discord.Client):
             vetoed=tally.veto >= self.config.veto_threshold,
             voting_open=session.phase is service.Phase.SUGGEST,
             history=history,
+        )
+
+    def render_open_vote(self, session: Session, slot: Slot):  # noqa: ANN201
+        return render.slot_vote(
+            self.slot_number(session, slot),
+            slot,
+            service.candidates(self.conn, session),
+            service.slot_vote_counts(self.conn, slot),
+            service.past_ratings(self.conn, session),
         )
 
     def render_rating(self, session: Session, slot: Slot):  # noqa: ANN201
@@ -309,6 +312,32 @@ class LanBot(discord.Client):
                 log.warning("Can't reach channel %s of LAN %r", session.channel_id, session.name)
                 return None
         return channel
+
+    async def refresh_game(self, session: Session, game: service.Game) -> None:
+        """Show a changed game on its suggestion card and in an open live vote."""
+        if game.message_id:
+            embed, view = self.render_suggestion(session, game)
+            await self.edit_message(session, game.message_id, embed=embed, view=view)
+        await self.refresh_open_votes(session)
+
+    async def forget_game(self, session: Session, game: service.Game) -> None:
+        """Take a removed game's card down and drop it from an open live vote."""
+        if game.message_id:
+            channel = await self.channel_for(session)
+            if channel is not None:
+                try:
+                    await channel.get_partial_message(game.message_id).delete()
+                except discord.HTTPException:
+                    log.warning("Couldn't delete the card of %r in LAN %r", game.name, session.name)
+        await self.refresh_open_votes(session)
+
+    async def refresh_open_votes(self, session: Session) -> None:
+        if session.phase is not service.Phase.PLAYING:
+            return
+        for slot in service.slots(self.conn, session):
+            if slot.vote_open:
+                embed, view = self.render_open_vote(session, slot)
+                await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
 
     async def edit_message(self, session: Session, message_id: int, **kwargs) -> None:  # noqa: ANN003
         channel = await self.channel_for(session)

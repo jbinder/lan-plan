@@ -98,15 +98,16 @@ def test_pool_add_sets_or_keeps_the_link(conn, session):
 
 def test_suggester_and_admins_can_change_the_link(conn, session):
     service.suggest(conn, session, ALICE, "Quake")
-    assert service.set_link(conn, session, "quake", STEAM_AOE, ALICE, False).link == STEAM_AOE
+    assert service.edit_game(conn, session, "quake", ALICE, False, link=STEAM_AOE).link == STEAM_AOE
     with pytest.raises(UserError, match="Only whoever suggested"):
-        service.set_link(conn, session, "Quake", None, BOB, False)
-    assert service.set_link(conn, session, "Quake", None, BOB, True).link is None
+        service.edit_game(conn, session, "Quake", BOB, False, remove_link=True)
+    assert service.edit_game(conn, session, "Quake", BOB, True, remove_link=True).link is None
 
 
-def test_link_only_for_games_of_this_lan(conn, session):
-    with pytest.raises(UserError, match="isn't part of this LAN"):
-        service.set_link(conn, session, "Quake", STEAM_AOE, ALICE, True)
+def test_link_and_remove_link_together_is_refused(conn, session):
+    service.suggest(conn, session, ALICE, "Quake")
+    with pytest.raises(UserError, match="not both"):
+        service.edit_game(conn, session, "Quake", ALICE, False, link=STEAM_AOE, remove_link=True)
 
 
 def test_old_database_gets_the_link_column(tmp_path):

@@ -69,6 +69,12 @@ def test_servers_share_nothing_even_with_the_same_player(conn, session):
     assert service.past_ratings(conn, other) == {}
 
 
+def test_rename_lan(conn, session):
+    assert service.rename_session(conn, session, "  New   Year LAN ").name == "New Year LAN"
+    with pytest.raises(UserError, match="1 to 100"):
+        service.rename_session(conn, session, " ")
+
+
 def test_no_open_session_gives_hint(conn):
     with pytest.raises(UserError, match="/lan create"):
         service.require_open_session(conn, GUILD)
@@ -630,3 +636,87 @@ def test_name_suggestions_offer_current_and_earlier_games(conn, session):
     ]
     assert service.name_suggestions(conn, later, "strike") == [("Counter-Strike 2", False)]
     assert service.name_suggestions(conn, later, "a")[0] == ("Age of Empires II", True)
+
+
+# --- editing and removing games -----------------------------------------------
+
+
+def test_suggester_can_rename_own_game_while_suggestions_are_open(conn, session):
+    service.suggest(conn, session, ALICE, "Quak")
+    renamed = service.edit_game(conn, session, "quak", ALICE, False, new_name="Quake")
+    assert renamed.name == "Quake"
+    assert service.find_game(conn, session, "quake").id == renamed.id
+    assert service.find_game(conn, session, "quak") is None
+
+
+def test_rename_can_fix_only_the_case(conn, session):
+    service.suggest(conn, session, ALICE, "quake")
+    assert service.edit_game(conn, session, "quake", ALICE, False, new_name="Quake").name == "Quake"
+
+
+def test_rename_onto_another_game_is_refused(conn, session):
+    suggest_all(conn, session, "Quake", "Doom")
+    with pytest.raises(UserError, match="already part of this LAN"):
+        service.edit_game(conn, session, "Doom", ALICE, False, new_name="quake")
+    assert service.find_game(conn, session, "Doom") is not None
+
+
+def test_edit_needs_something_to_change(conn, session):
+    service.suggest(conn, session, ALICE, "Quake")
+    with pytest.raises(UserError, match="Give a new name"):
+        service.edit_game(conn, session, "Quake", ALICE, False)
+
+
+def test_others_cannot_edit_or_remove_a_game(conn, session):
+    service.suggest(conn, session, ALICE, "Quake")
+    with pytest.raises(UserError, match="Only whoever suggested"):
+        service.edit_game(conn, session, "Quake", BOB, False, new_name="Doom")
+    with pytest.raises(UserError, match="Only whoever suggested"):
+        service.remove_game(conn, session, "Quake", BOB, False)
+
+
+def test_after_suggestions_only_admins_change_games(conn, session):
+    service.suggest(conn, session, ALICE, "Quake")
+    session = to_planning(conn, session)
+    with pytest.raises(UserError, match="only admins"):
+        service.edit_game(conn, session, "Quake", ALICE, False, new_name="Quake Live")
+    assert service.edit_game(conn, session, "Quake", ADMIN, True, new_name="Quake Live").name == "Quake Live"
+
+
+def test_remove_game_deletes_its_votes(conn, session):
+    quake, doom = suggest_all(conn, session, "Quake", "Doom")
+    service.cast_vote(conn, quake, BOB, "veto", veto_limit=2)
+    removed = service.remove_game(conn, session, "quake", ALICE, False)
+    assert removed.id == quake.id
+    assert service.find_game(conn, session, "Quake") is None
+    assert service.vetoes_used(conn, session, BOB) == 0  # the veto is given back
+    assert [r.game.name for r in service.ranking(conn, session, 1)] == ["Doom"]
+
+
+def test_removed_game_leaves_the_live_vote(conn, session):
+    suggest_all(conn, session, "Quake", "Doom")
+    session = to_planning(conn, session)
+    session = to_playing(conn, session)
+    slot = service.slots(conn, session)[0]
+    service.set_vote_message(conn, slot, 999)
+    doom = service.find_game(conn, session, "Doom")
+    service.cast_slot_vote(conn, slot.id, BOB, doom.id)
+    service.remove_game(conn, session, "Doom", ADMIN, True)
+    assert [g.name for g in service.candidates(conn, session)] == ["Quake"]
+    assert service.slot_vote_counts(conn, service.get_slot(conn, slot.id)) == {}
+
+
+def test_picked_game_cannot_be_removed(conn, session):
+    suggest_all(conn, session, "Quake")
+    session = to_planning(conn, session)
+    session = to_playing(conn, session)
+    slot = service.slots(conn, session)[0]
+    service.set_vote_message(conn, slot, 999)
+    service.resolve_slot(conn, service.get_slot(conn, slot.id), random.Random(1))
+    with pytest.raises(UserError, match="already been picked"):
+        service.remove_game(conn, session, "Quake", ADMIN, True)
+
+
+def test_unknown_game_cannot_be_edited(conn, session):
+    with pytest.raises(UserError, match="isn't part of this LAN"):
+        service.edit_game(conn, session, "Quake", ADMIN, True, new_name="Doom")
