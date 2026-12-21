@@ -136,6 +136,41 @@ def message_link(session: Session, message_id: int) -> str:
     return f"https://discord.com/channels/{session.guild_id}/{session.channel_id}/{message_id}"
 
 
+MAX_NAMES = 20
+
+
+def people(user_ids: list[int]) -> str:
+    """Players as mentions (shown as names, never pinging), shortened for long lists."""
+    shown = " ".join(f"<@{u}>" for u in user_ids[:MAX_NAMES])
+    more = len(user_ids) - MAX_NAMES
+    return shown + (f" +{more} more" if more > 0 else "")
+
+
+# Up to this many named voters, a card shows one column per vote with a name per line;
+# above it, one line per vote keeps the card from growing too tall.
+COLUMN_VOTERS = 10
+
+
+def vote_columns(tally: Tally, voters: dict[str, list[int]]) -> list[tuple[str, str]]:
+    def names(kind: str) -> str:
+        return "\n".join(f"<@{u}>" for u in voters.get(kind, [])) or "-"
+
+    return [
+        (f"👍 Want ({tally.up})", names("up")),
+        (f"👎 Meh ({tally.down})", names("down")),
+        (f"⛔ Veto ({tally.veto})", "anonymous" if tally.veto else "-"),
+    ]
+
+
+def vote_lines(tally: Tally, voters: dict[str, list[int]]) -> list[str]:
+    lines = []
+    for kind, mark, count in (("up", "👍", tally.up), ("down", "👎", tally.down)):
+        named = voters.get(kind)
+        lines.append(f"{mark} **{count}**" + (f" · {people(named)}" if named else ""))
+    lines.append(f"⛔ **{tally.veto}**")
+    return lines
+
+
 def suggestion(
     game: Game,
     tally: Tally,
@@ -143,13 +178,17 @@ def suggestion(
     voting_open: bool,
     history: list[tuple[str, float, int]] = (),
     image: str | None = None,
+    voters: dict[str, list[int]] | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [f"Suggested by <@{game.suggested_by}>"]
     if game.link:
         lines.append(get_it(game))
     if details_line(game):
         lines.append(details_line(game))
-    lines += ["", f"👍 {tally.up}   👎 {tally.down}   ⛔ {tally.veto}"]
+    voters = voters or {}
+    columns = sum(len(v) for v in voters.values()) <= COLUMN_VOTERS
+    if not columns:
+        lines += [""] + vote_lines(tally, voters)
     if vetoed:
         lines += ["", "⛔ **Vetoed:** out of the running."]
     if history:
@@ -161,6 +200,9 @@ def suggestion(
         description=clip(lines),
         colour=RED if vetoed else BLURPLE,
     )
+    if columns:
+        for name, value in vote_columns(tally, voters):
+            embed.add_field(name=name, value=value, inline=True)
     if image:
         embed.set_image(url=image)
     view = discord.ui.View(timeout=None)

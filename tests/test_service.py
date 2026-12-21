@@ -814,3 +814,21 @@ def test_my_votes_only_counts_this_lan(conn, session):
     service.cast_vote(conn, service.get_game(conn, quake.id), BOB, "veto", veto_limit=2)
     other = service.create_session(conn, 2, 20, "Other", False, NOW)
     assert service.my_votes(conn, other, BOB, 2) == service.MyVotes([], 2, [], [])
+
+
+def test_outdated_cards_are_found_once(conn, session):
+    quake, doom = suggest_all(conn, session, "Quake", "Doom")
+    service.set_game_message(conn, quake.id, 11)  # posted with the current layout
+    service.set_game_message(conn, doom.id, 12)
+    conn.execute("UPDATE games SET card_version = 0 WHERE id = ?", (doom.id,))  # an older card
+    assert [g.name for _, g in service.outdated_cards(conn)] == ["Doom"]
+    service.mark_card_current(conn, doom.id)
+    assert service.outdated_cards(conn) == []
+
+
+def test_cards_of_ended_lans_are_left_alone(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    service.set_game_message(conn, quake.id, 11)
+    conn.execute("UPDATE games SET card_version = 0")
+    service.end_session(conn, session, NOW)
+    assert service.outdated_cards(conn) == []

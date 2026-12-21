@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS games (
     modes        TEXT,
     image_url    TEXT,
     max_players  INTEGER,
+    card_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE (session_id, norm_name)
 );
 
@@ -113,6 +114,7 @@ _ADDED_COLUMNS = [
     ("games", "modes", "TEXT"),
     ("games", "image_url", "TEXT"),
     ("games", "max_players", "INTEGER"),
+    ("games", "card_version", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 

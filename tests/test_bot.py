@@ -69,3 +69,24 @@ def test_phase_change_by_someone_else_is_not_announced_twice(bot, monkeypatch):
     result = asyncio.run(bot.follow_outline(stale, NOW))
     assert sent == []
     assert result.phase is service.Phase.PLANNING
+
+
+def test_old_cards_are_redrawn_once(bot, monkeypatch):
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW)
+    quake = service.suggest(bot.conn, session, 201, "Quake")
+    service.set_game_message(bot.conn, quake.id, 11)
+    bot.conn.execute("UPDATE games SET card_version = 0")
+    edited = []
+
+    async def fake_edit(session, message_id, **kwargs):
+        edited.append(message_id)
+        return True
+
+    async def no_attach(session):
+        return False
+
+    monkeypatch.setattr(bot, "edit_message", fake_edit)
+    monkeypatch.setattr(bot, "can_attach", no_attach)
+    asyncio.run(bot.update_old_cards())
+    asyncio.run(bot.update_old_cards())
+    assert edited == [11]

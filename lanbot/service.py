@@ -462,8 +462,29 @@ def suggest(
         raise UserError(f"**{name}** has already been suggested.") from exc
 
 
+# Raise this when the suggestion card's layout changes: on start, the bot then
+# redraws the cards of open LANs that were drawn with an older layout, once.
+CARD_VERSION = 2
+
+
 def set_game_message(conn: sqlite3.Connection, game_id: int, message_id: int) -> None:
-    conn.execute("UPDATE games SET message_id = ? WHERE id = ?", (message_id, game_id))
+    conn.execute(
+        "UPDATE games SET message_id = ?, card_version = ? WHERE id = ?", (message_id, CARD_VERSION, game_id)
+    )
+
+
+def outdated_cards(conn: sqlite3.Connection) -> list[tuple[Session, Game]]:
+    """Cards of open LANs drawn with an older layout than CARD_VERSION."""
+    rows = conn.execute(
+        "SELECT g.id AS game_id, s.id AS session_id FROM games g JOIN sessions s ON s.id = g.session_id"
+        " WHERE s.phase != 'ended' AND g.message_id IS NOT NULL AND g.card_version < ? ORDER BY g.id",
+        (CARD_VERSION,),
+    ).fetchall()
+    return [(get_session(conn, r["session_id"]), get_game(conn, r["game_id"])) for r in rows]
+
+
+def mark_card_current(conn: sqlite3.Connection, game_id: int) -> None:
+    conn.execute("UPDATE games SET card_version = ? WHERE id = ?", (CARD_VERSION, game_id))
 
 
 def tally(conn: sqlite3.Connection, game_id: int) -> Tally:
@@ -473,6 +494,16 @@ def tally(conn: sqlite3.Connection, game_id: int) -> Tally:
         ).fetchall()
     )
     return Tally(counts.get("up", 0), counts.get("down", 0), counts.get("veto", 0))
+
+
+def voters(conn: sqlite3.Connection, game_id: int) -> dict[str, list[int]]:
+    """Who voted 👍 and 👎 on a game, in the order they voted. Vetoes stay anonymous."""
+    result: dict[str, list[int]] = {"up": [], "down": []}
+    for row in conn.execute(
+        "SELECT kind, user_id FROM votes WHERE game_id = ? AND kind != 'veto' ORDER BY rowid", (game_id,)
+    ):
+        result[row["kind"]].append(row["user_id"])
+    return result
 
 
 def vetoes_used(conn: sqlite3.Connection, session: Session, user_id: int) -> int:

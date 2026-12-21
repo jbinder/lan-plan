@@ -480,3 +480,40 @@ def test_my_votes_embed_groups_and_links(conn, session):
     assert text.index("Not voted yet") < text.index("👍 Up")
     assert f"[Doom](https://discord.com/channels/{GUILD}/10/12)" in text
     assert "Vetoes left: **2** of 2" in text
+
+
+def test_card_names_voters_but_not_vetoes(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    for user, kind in ((BOB, "up"), (ALICE, "up"), (303, "down"), (404, "veto")):
+        service.cast_vote(conn, service.get_game(conn, quake.id), user, kind, veto_limit=2)
+    voters = service.voters(conn, quake.id)
+    assert voters == {"up": [BOB, ALICE], "down": [303]}
+    embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters=voters)
+    fields = [(f.name, f.value) for f in embed.fields]
+    assert fields == [
+        ("👍 Want (2)", f"<@{BOB}>\n<@{ALICE}>"),
+        ("👎 Meh (1)", "<@303>"),
+        ("⛔ Veto (1)", "anonymous"),  # vetoes stay anonymous
+    ]
+    assert all(f.inline for f in embed.fields)
+
+
+def test_many_voters_get_one_line_per_vote(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    for user in range(1000, 1011):  # 11 voters
+        service.cast_vote(conn, service.get_game(conn, quake.id), user, "up", veto_limit=2)
+    voters = service.voters(conn, quake.id)
+    embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters=voters)
+    assert embed.fields == []
+    assert "👍 **11** · <@1000> <@1001>" in embed.description
+    assert "👎 **0**" in embed.description and "⛔ **0**" in embed.description
+
+
+def test_card_without_votes_shows_empty_columns(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters={})
+    assert [f.value for f in embed.fields] == ["-", "-", "-"]
+
+
+def test_long_voter_lists_are_shortened():
+    assert render.people(list(range(1, 26))).endswith("<@20> +5 more")

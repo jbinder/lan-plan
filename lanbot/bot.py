@@ -39,7 +39,7 @@ class LanBot(discord.Client):
         self.stores = StoreSearch() if config.store_lookup else None
         self.images = ImageCache(Path(config.db_path).parent / "images")
         self.tree = app_commands.CommandTree(self)
-        self._guild_commands_checked = False
+        self._started = False
         self._tick_lock = asyncio.Lock()
         self._unreachable_until: dict[int, float] = {}  # session id -> time
         self.tree.on_error = self.on_app_command_error
@@ -69,9 +69,12 @@ class LanBot(discord.Client):
 
     async def on_ready(self) -> None:
         log.info("Logged in as %s in %d server(s)", self.user, len(self.guilds))
-        if not self.config.guild_id and not self._guild_commands_checked:
-            self._guild_commands_checked = True  # on_ready also fires after reconnects
+        if self._started:
+            return  # on_ready also fires after reconnects
+        self._started = True
+        if not self.config.guild_id:
             await self.remove_guild_commands()
+        await self.update_old_cards()
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
         """Removed from a server: end its open LAN, which can't post anything any more."""
@@ -149,6 +152,7 @@ class LanBot(discord.Client):
             await interaction.response.edit_message(
                 embed=embed, view=view, **self.keep_image(game, interaction.message, attach)
             )
+            service.mark_card_current(self.conn, game.id)
             await interaction.followup.send(confirmation, ephemeral=True)
 
         await self._button(interaction, run)
@@ -243,6 +247,7 @@ class LanBot(discord.Client):
             voting_open=session.phase is service.Phase.SUGGEST,
             history=history,
             image=self.image_ref(game, attach),
+            voters=service.voters(self.conn, game.id),
         )
 
     # --- game images ------------------------------------------------------
@@ -387,13 +392,31 @@ class LanBot(discord.Client):
 
     async def refresh_game(self, session: Session, game: service.Game) -> None:
         """Show a changed game on its suggestion card and in an open live vote."""
-        if game.message_id:
-            attach = await self.can_attach(session)
-            embed, view = self.render_suggestion(session, game, attach)
-            await self.edit_message(
-                session, game.message_id, embed=embed, view=view, attachments=self.image_files(game, attach)
-            )
+        await self.redraw_card(session, game)
         await self.refresh_open_votes(session)
+
+    async def redraw_card(self, session: Session, game: service.Game) -> bool:
+        if not game.message_id:
+            return False
+        attach = await self.can_attach(session)
+        embed, view = self.render_suggestion(session, game, attach)
+        done = await self.edit_message(
+            session, game.message_id, embed=embed, view=view, attachments=self.image_files(game, attach)
+        )
+        if done:
+            service.mark_card_current(self.conn, game.id)
+        return done
+
+    async def update_old_cards(self) -> None:
+        """Redraw cards of open LANs that still show an older layout (once per layout change)."""
+        cards = service.outdated_cards(self.conn)
+        for session, game in cards:
+            try:
+                await self.redraw_card(session, game)
+            except Exception:
+                log.exception("Couldn't redraw the card of %r", game.name)
+        if cards:
+            log.info("Redrew %d suggestion card(s) with the current layout", len(cards))
 
     async def forget_game(self, session: Session, game: service.Game) -> None:
         """Take a removed game's card down and drop it from an open live vote."""
@@ -414,14 +437,16 @@ class LanBot(discord.Client):
                 embed, view = self.render_open_vote(session, slot)
                 await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
 
-    async def edit_message(self, session: Session, message_id: int, **kwargs) -> None:  # noqa: ANN003
+    async def edit_message(self, session: Session, message_id: int, **kwargs) -> bool:  # noqa: ANN003
         channel = await self.channel_for(session)
         if channel is None:
-            return
+            return False
         try:
             await channel.get_partial_message(message_id).edit(**kwargs)
         except discord.HTTPException:
             log.warning("Couldn't edit message %s in LAN %r", message_id, session.name)
+            return False
+        return True
 
     # --- scheduler --------------------------------------------------------
 
