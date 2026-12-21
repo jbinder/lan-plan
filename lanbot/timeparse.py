@@ -13,6 +13,15 @@ _SHORT = re.compile(r"^(\d{1,2})\.(\d{1,2})\.?\s+(\d{1,2}):(\d{2})$")
 _TIME = re.compile(r"^(\d{1,2}):(\d{2})$")
 
 START_HELP = "Use `2026-12-27 14:00`, `27.12.2026 14:00` or `27.12. 14:00`."
+# Dates further away than this are typos (or attempts to make the bot do silly
+# amounts of work); they also keep timestamps far from overflowing.
+MAX_DISTANCE = timedelta(days=3 * 366)
+
+
+def _near(moment: datetime, reference: datetime, text: str) -> datetime:
+    if abs(moment - reference) > MAX_DISTANCE:
+        raise UserError(f"{text!r} is too far away. Times must be within three years.")
+    return moment
 
 
 def parse_start(text: str, tz: ZoneInfo, now: datetime) -> datetime:
@@ -20,9 +29,10 @@ def parse_start(text: str, tz: ZoneInfo, now: datetime) -> datetime:
     text = " ".join(text.split())
     for fmt in _FORMATS:
         try:
-            return datetime.strptime(text, fmt).replace(tzinfo=tz)
+            parsed = datetime.strptime(text, fmt).replace(tzinfo=tz)
         except ValueError:
-            pass
+            continue
+        return _near(parsed, now, text)
     match = _SHORT.match(text)
     if match:
         day, month, hour, minute = (int(g) for g in match.groups())
@@ -59,7 +69,8 @@ def parse_end(text: str, start: datetime) -> datetime:
         return end
     for fmt in _FORMATS:
         try:
-            return datetime.strptime(text, fmt).replace(tzinfo=start.tzinfo)
+            parsed = datetime.strptime(text, fmt).replace(tzinfo=start.tzinfo)
         except ValueError:
-            pass
+            continue
+        return _near(parsed, start, text)
     raise UserError(f"I couldn't read the end time {text!r}. Use `17:00` or a full date and time.")

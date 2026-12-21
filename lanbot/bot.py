@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import sqlite3
 import time
@@ -14,13 +15,16 @@ from discord.ext import tasks
 from . import render, service
 from .components import ALL_DYNAMIC_ITEMS, FeedbackModal
 from .config import Config
-from .service import Session, Slot, UserError
+from .service import PhaseChanged, Session, Slot, UserError
 from .images import ImageCache
 from .stores import StoreSearch
 
 log = logging.getLogger(__name__)
 
 TICK_SECONDS = 20
+# After a LAN's channel can't be reached, leave that LAN alone for a while, so a
+# deleted channel or missing permission doesn't cause a failed request every tick.
+UNREACHABLE_PAUSE_SECONDS = 600
 
 
 class LanBot(discord.Client):
@@ -36,6 +40,8 @@ class LanBot(discord.Client):
         self.images = ImageCache(Path(config.db_path).parent / "images")
         self.tree = app_commands.CommandTree(self)
         self._guild_commands_checked = False
+        self._tick_lock = asyncio.Lock()
+        self._unreachable_until: dict[int, float] = {}  # session id -> time
         self.tree.on_error = self.on_app_command_error
 
     async def setup_hook(self) -> None:
@@ -66,6 +72,16 @@ class LanBot(discord.Client):
         if not self.config.guild_id and not self._guild_commands_checked:
             self._guild_commands_checked = True  # on_ready also fires after reconnects
             await self.remove_guild_commands()
+
+    async def on_guild_remove(self, guild: discord.Guild) -> None:
+        """Removed from a server: end its open LAN, which can't post anything any more."""
+        session = service.open_session(self.conn, guild.id)
+        if session is not None:
+            try:
+                service.end_session(self.conn, session, int(time.time()))
+                log.info("Ended LAN %r: the bot was removed from its server", session.name)
+            except PhaseChanged:
+                pass
 
     async def remove_guild_commands(self) -> None:
         """Drop commands an earlier start with GUILD_ID registered for one server.
@@ -361,8 +377,13 @@ class LanBot(discord.Client):
                 channel = await self.fetch_channel(session.channel_id)
             except discord.HTTPException:
                 log.warning("Can't reach channel %s of LAN %r", session.channel_id, session.name)
+                self.pause(session)
                 return None
         return channel
+
+    def pause(self, session: Session) -> None:
+        """Leave a LAN alone for a while after its channel failed us."""
+        self._unreachable_until[session.id] = time.time() + UNREACHABLE_PAUSE_SECONDS
 
     async def refresh_game(self, session: Session, game: service.Game) -> None:
         """Show a changed game on its suggestion card and in an open live vote."""
@@ -413,16 +434,35 @@ class LanBot(discord.Client):
         await self.wait_until_ready()
 
     async def tick(self) -> None:
-        now = int(time.time())
-        rows = self.conn.execute("SELECT * FROM sessions WHERE phase != 'ended'").fetchall()
-        for row in rows:
-            session = Session.from_row(row)
+        """One scheduler round. Never runs twice at once, and never raises.
+
+        Commands call it too, right after a change; the lock keeps such a call
+        and the timed loop from both acting on the same time box.
+        """
+        async with self._tick_lock:
             try:
-                session = await self.follow_outline(session, now)
-                if session.phase is service.Phase.PLAYING:
-                    await self.run_session(session, now)
+                ids = [r["id"] for r in self.conn.execute("SELECT id FROM sessions WHERE phase != 'ended'")]
             except Exception:
-                log.exception("Scheduler failed for LAN %r", session.name)
+                log.exception("Scheduler couldn't read the LANs")
+                return
+            for session_id in ids:
+                if time.time() < self._unreachable_until.get(session_id, 0):
+                    continue
+                session = None
+                try:
+                    # Read fresh: commands may have changed it while earlier LANs were handled.
+                    session = service.get_session(self.conn, session_id)
+                    if session.phase is service.Phase.ENDED:
+                        continue
+                    now = int(time.time())
+                    session = await self.follow_outline(session, now)
+                    if session.phase is service.Phase.PLAYING:
+                        await self.run_session(session, now)
+                except (discord.Forbidden, discord.NotFound) as exc:
+                    log.warning("LAN %s can't post right now (%s); trying again later", session_id, exc)
+                    self._unreachable_until[session_id] = time.time() + UNREACHABLE_PAUSE_SECONDS
+                except Exception:
+                    log.exception("Scheduler failed for LAN %r", session.name if session else session_id)
 
     async def follow_outline(self, session: Session, now: int) -> Session:
         """Switch phases when the outline's times are reached, and announce it."""
@@ -438,25 +478,35 @@ class LanBot(discord.Client):
         channel = await self.channel_for(session)
         if channel is None:
             return session
-        if change == "plan":
-            await channel.send(**self.enter_planning(session))
-        elif change == "start":
-            try:
-                message = self.enter_playing(session)
-            except UserError as exc:
-                if not session.start_warned:
-                    service.mark_start_warned(self.conn, session)
-                    await channel.send(
-                        f"⚠️ **{session.name}** should start now, but: {exc} "
-                        "Fix it, then run `/lan start`."
-                    )
-                return session
-            await channel.send(**message)
-        elif change == "end":
-            session, summary = self.enter_ended(session)
-            await channel.send(**summary)
-            await self.post_feedback(session)
+        try:
+            if change == "plan":
+                await channel.send(**self.enter_planning(session))
+            elif change == "start":
+                await self.start_on_time(session, channel)
+            elif change == "end":
+                session, summary = self.enter_ended(session)
+                try:
+                    await channel.send(**summary)
+                finally:
+                    await self.post_feedback(session)  # even if the summary couldn't be sent
+        except PhaseChanged:
+            pass  # an admin was quicker; nothing left to announce
         return service.get_session(self.conn, session.id)
+
+    async def start_on_time(self, session: Session, channel: discord.abc.Messageable) -> None:
+        try:
+            message = self.enter_playing(session)
+        except PhaseChanged:
+            raise
+        except UserError as exc:
+            if not session.start_warned:
+                service.mark_start_warned(self.conn, session)
+                await channel.send(
+                    f"⚠️ **{session.name}** should start now, but: {exc} "
+                    "Fix it, then run `/lan start`."
+                )
+            return
+        await channel.send(**message)
 
     async def run_session(self, session: Session, now: int) -> None:
         all_slots = service.slots(self.conn, session)

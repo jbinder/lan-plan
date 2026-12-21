@@ -720,3 +720,55 @@ def test_picked_game_cannot_be_removed(conn, session):
 def test_unknown_game_cannot_be_edited(conn, session):
     with pytest.raises(UserError, match="isn't part of this LAN"):
         service.edit_game(conn, session, "Quake", ADMIN, True, new_name="Doom")
+
+
+# --- review fixes: limits and races -----------------------------------------------
+
+
+def test_huge_lan_is_refused_without_building_boxes(conn, session, monkeypatch):
+    def no_building(*args):
+        raise AssertionError("boxes must not be built for a range that's too long")
+
+    monkeypatch.setattr(service, "segment", no_building)
+    with pytest.raises(UserError, match="time boxes; the most is"):
+        service.set_outline(conn, session, NOW, 5, lan_start=NOW, lan_end=NOW + 10**12, slot_minutes=5)
+
+
+def test_phase_change_happens_only_once(conn, session):
+    stale = service.get_session(conn, session.id)
+    service.close_suggestions(conn, session, 1, 20)
+    with pytest.raises(service.PhaseChanged):
+        service.close_suggestions(conn, stale, 1, 20)
+
+
+def test_ending_twice_is_refused_and_keeps_the_first_end(conn, session):
+    stale = service.get_session(conn, session.id)
+    ended = service.end_session(conn, session, NOW)
+    with pytest.raises(service.PhaseChanged):
+        service.end_session(conn, stale, NOW + HOUR)
+    with pytest.raises(service.PhaseChanged):
+        service.end_session(conn, ended, NOW + HOUR)
+    assert service.get_session(conn, session.id).ended_at == NOW
+
+
+def test_suggestions_per_player_are_limited(conn, session, monkeypatch):
+    monkeypatch.setattr(service, "MAX_SUGGESTIONS_PER_PLAYER", 2)
+    suggest_all(conn, session, "Quake", "Doom")
+    with pytest.raises(UserError, match="already suggested 2 games"):
+        service.suggest(conn, session, ALICE, "Unreal")
+    assert service.suggest(conn, session, BOB, "Unreal").name == "Unreal"  # others still can
+
+
+def test_games_per_lan_are_limited(conn, session, monkeypatch):
+    monkeypatch.setattr(service, "MAX_GAMES_PER_LAN", 2)
+    service.suggest(conn, session, ALICE, "Quake")
+    service.suggest(conn, session, BOB, "Doom")
+    with pytest.raises(UserError, match="already has 2 games"):
+        service.suggest(conn, session, CARL, "Unreal")
+
+
+def test_require_game_editor(conn, session):
+    service.suggest(conn, session, ALICE, "Quake")
+    assert service.require_game_editor(conn, session, "quake", ALICE, False).name == "Quake"
+    with pytest.raises(UserError, match="Only whoever suggested"):
+        service.require_game_editor(conn, session, "Quake", BOB, False)

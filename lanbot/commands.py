@@ -30,7 +30,11 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             return False
         if member.guild_permissions.manage_guild:
             return True
-        return bool(config.admin_role and any(r.name == config.admin_role for r in member.roles))
+        # A role ID can't be faked by creating another role with the same name.
+        return bool(
+            config.admin_role
+            and any(config.admin_role in (r.name, str(r.id)) for r in member.roles)
+        )
 
     def require_admin(interaction: discord.Interaction) -> None:
         if not isinstance(interaction.user, discord.Member):
@@ -242,9 +246,9 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     async def lan_list(interaction: discord.Interaction) -> None:
         sessions = service.list_sessions(conn, interaction.guild_id)
         lines = [
-            f"• **{s.name}**: {service.PHASE_LABEL[s.phase]}" for s in sessions
+            f"• **{render.esc(s.name)}**: {service.PHASE_LABEL[s.phase]}" for s in sessions
         ] or ["No LANs yet. Start one with `/lan create`."]
-        await interaction.response.send_message("\n".join(lines), ephemeral=True)
+        await interaction.response.send_message(embed=discord.Embed(description=render.clip(lines)), ephemeral=True)
 
     bot.tree.add_command(lan)
 
@@ -312,6 +316,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         service.require_phase(session, Phase.SUGGEST)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
         game, details = await lookup(game, link, players)
+        session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         existing = service.find_game(conn, session, game)
         if existing is not None and existing.message_id and session.phase is Phase.SUGGEST:
             raise UserError(
@@ -392,12 +397,14 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     ) -> None:
         session = session_of(interaction)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
-        current = service.find_game(conn, session, game)
+        # Check the right to edit before asking Steam or GOG anything.
+        current = service.require_game_editor(conn, session, game, interaction.user.id, is_admin(interaction))
         if refresh and not link:
-            link = current.link if current else None
+            link = current.link
             if not link:
                 raise UserError("This game has no Steam or GOG link to look up. Give one under `link`.")
-        _, details = await lookup(None, link, players, current.name if current else None)
+        _, details = await lookup(None, link, players, current.name)
+        session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         if refresh and not (details.genres or details.modes or details.image_url):
             raise UserError(
                 "I couldn't get details from that link. Only Steam and GOG links work, and the stores "
@@ -467,6 +474,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         service.require_phase(session, Phase.PLANNING)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
         game, details = await lookup(game, link, players)
+        session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         added = service.pool_add(conn, session, interaction.user.id, game, config.pool_size, details)
         await interaction.followup.send(
             f"Added **{added.name}** to the pool.", embed=bot.pool_embed(session), ephemeral=True

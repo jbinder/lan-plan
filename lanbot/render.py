@@ -40,11 +40,17 @@ def slot_range(slot: Slot) -> str:
     return f"{ts(slot.starts_at, 'f')} – {ts(slot.ends_at, 't')}"
 
 
-def _clip(lines: list[str]) -> str:
+def clip(lines: list[str]) -> str:
+    """Lines joined, cut to what fits in an embed description."""
     text = "\n".join(lines)
     if len(text) <= DESCRIPTION_LIMIT:
         return text
     return text[: DESCRIPTION_LIMIT - 2].rsplit("\n", 1)[0] + "\n…"
+
+
+def esc(text: str) -> str:
+    """Free text from players, shown as text: no masked links, bold or headings."""
+    return discord.utils.escape_markdown(text)
 
 
 def stars(average: float | None) -> str:
@@ -73,7 +79,10 @@ STORE_NAMES = {
 
 def store_name(url: str) -> str:
     """"Steam", "GOG", … or the site's address, so nobody is fooled by a link."""
-    host = (urlsplit(url).hostname or "").removeprefix("www.")
+    try:
+        host = (urlsplit(url).hostname or "").removeprefix("www.")
+    except ValueError:
+        return "link"
     for domain, name in STORE_NAMES.items():
         if host == domain or host.endswith("." + domain):
             return name
@@ -148,7 +157,7 @@ def suggestion(
     embed = discord.Embed(
         title=f"🎮 {game.name}",
         url=game.link,
-        description=_clip(lines),
+        description=clip(lines),
         colour=RED if vetoed else BLURPLE,
     )
     if image:
@@ -170,12 +179,12 @@ def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRating
             f"**{place}.** {named(r.game)}: {r.tally.score:+d} (👍 {r.tally.up} 👎 {r.tally.down})"
             + past(r.game, past_ratings) + brief(r.game)
         )
-    vetoed = [r.game.name for r in ranked if r.vetoed]
+    vetoed = [esc(r.game.name) for r in ranked if r.vetoed]
     if vetoed:
         lines += ["", "⛔ **Vetoed:** " + ", ".join(vetoed)]
     if not lines:
         lines = ["No suggestions yet. Use `/suggest`."]
-    return discord.Embed(title=f"Ranking for {session.name}", description=_clip(lines), colour=BLURPLE)
+    return discord.Embed(title=f"Ranking for {session.name}", description=clip(lines), colour=BLURPLE)
 
 
 def pool(
@@ -187,7 +196,7 @@ def pool(
     ] or ["The pool is empty. Add games with `/pool add`."]
     return discord.Embed(
         title=f"Game pool for {session.name} ({len(games)}/{size})",
-        description=_clip(lines),
+        description=clip(lines),
         colour=BLURPLE,
     )
 
@@ -196,7 +205,7 @@ def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) ->
     lines = []
     for number, slot in enumerate(all_slots, start=1):
         if slot.game_id:
-            what = f"**{games[slot.game_id].name}**"
+            what = f"**{esc(games[slot.game_id].name)}**"
         elif slot.resolved:
             what = "no game left"
         elif slot.vote_open:
@@ -206,7 +215,7 @@ def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) ->
         lines.append(f"**#{number}** {slot_range(slot)}: {what}")
     if not lines:
         lines = ["No time boxes yet. Add them with `/slot add`."]
-    return discord.Embed(title=f"Schedule for {session.name}", description=_clip(lines), colour=BLURPLE)
+    return discord.Embed(title=f"Schedule for {session.name}", description=clip(lines), colour=BLURPLE)
 
 
 def slot_vote(
@@ -225,12 +234,12 @@ def slot_vote(
         mark = "🏆 " if winner and g.id == winner.id else ""
         lines.append(f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}{brief(g)}")
     if closed:
-        lines += ["", f"Vote closed. Playing **{winner.name}**." if winner else "Vote closed."]
+        lines += ["", f"Vote closed. Playing **{esc(winner.name)}**." if winner else "Vote closed."]
     else:
         lines += ["", f"Click a game to vote. The vote closes {ts(slot.starts_at, 'R')}."]
     embed = discord.Embed(
         title="🗳️ What do we play next?",
-        description=_clip(lines),
+        description=clip(lines),
         colour=GREY if closed else BLURPLE,
     )
     if not options:
@@ -260,7 +269,7 @@ def announcement(number: int, slot: Slot, game: Game | None) -> str:
     if game is None:
         return f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
     # The link and image follow in the now_playing card.
-    return f"🎮 Time box **#{number}** starts now: **{game.name}** until {ts(slot.ends_at, 't')}. Have fun!"
+    return f"🎮 Time box **#{number}** starts now: **{esc(game.name)}** until {ts(slot.ends_at, 't')}. Have fun!"
 
 
 def rating(
@@ -279,7 +288,7 @@ def rating(
     if public and summary.by_user:
         lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in summary.by_user]
     lines += ["", "You can change your rating until the feedback round after the LAN closes."]
-    embed = discord.Embed(title=f"⭐ Rate {game.name}", description=_clip(lines), colour=GREEN)
+    embed = discord.Embed(title=f"⭐ Rate {game.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
     for value in range(1, 6):
         view.add_item(Rate(slot.id, value))
@@ -289,11 +298,11 @@ def rating(
 def ratings(session: Session, played: list[tuple[Slot, Game, RatingSummary]], title: str) -> discord.Embed:
     ordered = sorted(played, key=lambda p: (p[2].average is None, -(p[2].average or 0)))
     lines = [
-        f"**{i}.** {game.name}: {stars(summary.average)} ({summary.count})"
+        f"**{i}.** {esc(game.name)}: {stars(summary.average)} ({summary.count})"
         + (f" · [rate]({message_link(session, slot.rating_message_id)})" if slot.rating_message_id else "")
         for i, (slot, game, summary) in enumerate(ordered, start=1)
     ] or ["No games played yet."]
-    return discord.Embed(title=title, description=_clip(lines), colour=GREEN)
+    return discord.Embed(title=title, description=clip(lines), colour=GREEN)
 
 
 def status(
@@ -345,7 +354,7 @@ def feedback_prompt(
     if public and fb.by_user:
         lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in fb.by_user]
     lines += ["", f"Feedback closes {ts(closes_at, 'R')}."]
-    embed = discord.Embed(title=f"💬 Feedback for {session.name}", description=_clip(lines), colour=GREEN)
+    embed = discord.Embed(title=f"💬 Feedback for {session.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
     for value in range(1, 6):
         view.add_item(LanRate(session.id, value))
@@ -361,4 +370,4 @@ def feedback_report(session: Session, fb: Feedback, public: bool) -> discord.Emb
     for user, comment in fb.comments:
         quoted = "\n".join("> " + line for line in comment.splitlines())
         lines += [f"<@{user}>:" if public else "Anonymous:", quoted, ""]
-    return discord.Embed(title=f"💬 Feedback for {session.name}", description=_clip(lines), colour=GREEN)
+    return discord.Embed(title=f"💬 Feedback for {session.name}", description=clip(lines), colour=GREEN)

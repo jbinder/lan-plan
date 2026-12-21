@@ -6,10 +6,12 @@ without following redirects, up to MAX_BYTES, and only real JPEG, PNG or WebP fi
 
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
 import re
+import time
 from pathlib import Path
 from urllib.parse import urlsplit
 
@@ -20,7 +22,9 @@ from .service import clean_image_url
 log = logging.getLogger(__name__)
 
 MAX_BYTES = 2 * 1024 * 1024
-TIMEOUT_SECONDS = 5.0
+TIMEOUT_SECONDS = 4.0  # per download
+FETCH_SECONDS = 8.0  # for one image, all versions tried included
+FAILED_PAUSE_SECONDS = 600  # don't retry an image that just failed
 SUFFIXES = (".jpg", ".png", ".webp")
 
 
@@ -62,6 +66,7 @@ class ImageCache:
     def __init__(self, directory: Path) -> None:
         self.directory = directory
         self._http: aiohttp.ClientSession | None = None
+        self._failed: dict[str, float] = {}  # url -> time to try again
 
     async def close(self) -> None:
         if self._http is not None:
@@ -88,13 +93,16 @@ class ImageCache:
         path = self.cached(url)
         if path is not None:
             return path
-        data, suffix = None, None
-        for candidate in [*larger_versions(url), url]:
-            data = await self._download(candidate)
-            suffix = kind_of(data) if data else None
-            if suffix is not None:
-                break
+        if time.monotonic() < self._failed.get(url, 0):
+            return None
+        try:
+            data, suffix = await asyncio.wait_for(self._best_version(url), FETCH_SECONDS)
+        except TimeoutError:
+            data, suffix = None, None
         if suffix is None:
+            if len(self._failed) > 1000:
+                self._failed.clear()
+            self._failed[url] = time.monotonic() + FAILED_PAUSE_SECONDS
             return None
         self.directory.mkdir(parents=True, exist_ok=True)
         path = self.directory / f"{file_stem(url)}{suffix}"
@@ -102,6 +110,14 @@ class ImageCache:
         tmp.write_bytes(data)
         os.replace(tmp, path)  # never leave half-written images behind
         return path
+
+    async def _best_version(self, url: str) -> tuple[bytes | None, str | None]:
+        for candidate in [*larger_versions(url), url]:
+            data = await self._download(candidate)
+            suffix = kind_of(data) if data else None
+            if suffix is not None:
+                return data, suffix
+        return None, None
 
     async def _download(self, url: str) -> bytes | None:
         if self._http is None:

@@ -85,7 +85,7 @@ Everything is optional. See `.env.example` for the full list.
 |---|---|---|
 | `TZ` | `Europe/Berlin` | Time zone for the times you enter. Discord shows times to each player in their own time zone. |
 | `SLOT_MINUTES` | `60` | The default length of a game's time box. |
-| `ADMIN_ROLE` | none | A role that may run admin commands. Members with the **Manage Server** permission always can. |
+| `ADMIN_ROLE` | none | A role that may run admin commands, by name or (safer, since names can be copied) by role ID. Members with the **Manage Server** permission always can. |
 | `VETO_LIMIT` | `2` | Vetoes each player gets per LAN. |
 | `VETO_THRESHOLD` | `1` | How many vetoes knock a game out. |
 | `POOL_SIZE` | `20` | Most games in the pool (max 25). |
@@ -124,7 +124,7 @@ This gives the following outline, and the bot posts an announcement at each chan
 
 ### 1. 💡 Suggestion
 
-- **Suggesting:** `/suggest game:… [link:…] [players:…]` posts a card for the game with vote buttons. The game name autocompletes from games already suggested and from earlier LANs, which avoids duplicates, and below them from 🛒 Steam and GOG. Suggesting a game that's already on the list replies with a link to its card instead.
+- **Suggesting:** `/suggest game:… [link:…] [players:…]` posts a card for the game with vote buttons. The game name autocompletes from games already suggested and from earlier LANs, which avoids duplicates, and below them from 🛒 Steam and GOG. Suggesting a game that's already on the list replies with a link to its card instead. Each player can suggest up to 10 games per LAN, and a LAN holds up to 100.
 - **Game details:** picking a Steam or GOG match, or giving a Steam/GOG link, fills in the official name, the store link, the genre, how it can be played together (LAN, Online, Split screen, Co-op, PvP) and an image for the card. The store image is downloaded once, in the largest version that still shows the game's title, and kept in `data/images/`; clicking it in Discord opens it in full size. For games added without these details, `/game edit game:… refresh:True` fetches them from the game's Steam or GOG link. Steam and GOG don't say how many players a game supports, so `players` is entered by hand. The ranking, pool and live vote show the genre, LAN support and players next to each game.
 - **Links:** the optional link says where to get the game. Its autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot only contacts Steam's and GOG's own addresses, and only downloads images from their image servers.
 - **Voting:** 👍 and 👎 under each card. Clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game.

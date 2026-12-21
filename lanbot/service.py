@@ -22,6 +22,10 @@ class UserError(Exception):
     """A problem to show to the Discord user as is."""
 
 
+class PhaseChanged(UserError):
+    """The LAN moved on in the meantime, e.g. the scheduler and an admin at once."""
+
+
 class Phase(str, Enum):
     SUGGEST = "suggest"
     PLANNING = "planning"
@@ -212,11 +216,15 @@ def clean_link(text: str | None) -> str | None:
     text = (text or "").strip()
     if not text:
         return None
-    parts = urlsplit(text)
+    try:
+        parts = urlsplit(text)
+        hostname = parts.hostname
+    except ValueError:  # e.g. "https://[abc"
+        raise UserError("The link must be a web address starting with https://.") from None
     if (
         len(text) > MAX_LINK_LENGTH
         or parts.scheme.lower() not in ("http", "https")
-        or not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", parts.hostname or "")
+        or not re.fullmatch(r"[a-z0-9-]+(\.[a-z0-9-]+)+", hostname or "")
         or "@" in parts.netloc  # https://store.steampowered.com@evil.example hides the real site
         or any(c.isspace() or c in '<>"' for c in text)
     ):
@@ -233,8 +241,11 @@ IMAGE_HOSTS = ("steamstatic.com", "akamaihd.net", "gog-statics.com")
 def clean_image_url(url: str | None) -> str | None:
     if not url:
         return None
-    parts = urlsplit(url)
-    host = parts.hostname or ""
+    try:
+        parts = urlsplit(url)
+        host = parts.hostname or ""
+    except ValueError:
+        return None
     if parts.scheme != "https" or "@" in parts.netloc or len(url) > MAX_LINK_LENGTH:
         return None
     if not any(host == h or host.endswith("." + h) for h in IMAGE_HOSTS):
@@ -343,8 +354,21 @@ def list_sessions(conn: sqlite3.Connection, guild_id: int) -> list[Session]:
     return [Session.from_row(r) for r in rows]
 
 
-def _set_phase(conn: sqlite3.Connection, session: Session, phase: Phase) -> Session:
-    conn.execute("UPDATE sessions SET phase = ? WHERE id = ?", (phase.value, session.id))
+def _set_phase(
+    conn: sqlite3.Connection, session: Session, phase: Phase, ended_at: int | None = None
+) -> Session:
+    """Move on from the phase `session` was read in; refuse if that's no longer the phase.
+
+    Callers may hold a session object that was read before an await, so the
+    database decides: only one of two simultaneous changes wins.
+    """
+    cur = conn.execute(
+        "UPDATE sessions SET phase = ?, ended_at = COALESCE(?, ended_at) WHERE id = ? AND phase = ?",
+        (phase.value, ended_at, session.id, session.phase.value),
+    )
+    if cur.rowcount != 1:
+        current = get_session(conn, session.id)
+        raise PhaseChanged(f"**{current.name}** is already in the {PHASE_LABEL[current.phase]} phase.")
     return get_session(conn, session.id)
 
 
@@ -403,6 +427,12 @@ def _update_details(conn: sqlite3.Connection, game: Game, details: Details) -> N
         conn.execute(f"UPDATE games SET {assignments} WHERE id = ?", (*given.values(), game.id))
 
 
+# Limits against flooding a LAN with suggestions; far above what a LAN needs,
+# since the pool holds at most 25 games.
+MAX_SUGGESTIONS_PER_PLAYER = 10
+MAX_GAMES_PER_LAN = 100
+
+
 def suggest(
     conn: sqlite3.Connection,
     session: Session,
@@ -416,6 +446,16 @@ def suggest(
     details = clean_details(details)
     if find_game(conn, session, name) is not None:
         raise UserError(f"**{name}** has already been suggested.")
+    mine, total = conn.execute(
+        "SELECT SUM(suggested_by = ?), COUNT(*) FROM games WHERE session_id = ?", (user_id, session.id)
+    ).fetchone()
+    if (mine or 0) >= MAX_SUGGESTIONS_PER_PLAYER:
+        raise UserError(
+            f"You've already suggested {MAX_SUGGESTIONS_PER_PLAYER} games. "
+            "Remove one with `/game remove` to suggest another."
+        )
+    if total >= MAX_GAMES_PER_LAN:
+        raise UserError(f"This LAN already has {MAX_GAMES_PER_LAN} games, the most it can have.")
     try:
         return _insert_game(conn, session, user_id, name, details, in_pool=False)
     except sqlite3.IntegrityError as exc:  # suggested at the same moment by someone else
@@ -570,6 +610,15 @@ def _game_of_lan(conn: sqlite3.Connection, session: Session, name: str) -> Game:
     return game
 
 
+def require_game_editor(
+    conn: sqlite3.Connection, session: Session, name: str, user_id: int, is_admin: bool
+) -> Game:
+    """The game, if this user may change it; for checks before slow work like store lookups."""
+    game = _game_of_lan(conn, session, name)
+    _require_game_editor(session, game, user_id, is_admin)
+    return game
+
+
 def edit_game(
     conn: sqlite3.Connection,
     session: Session,
@@ -682,10 +731,11 @@ def _plan_boxes(starts_at: int, ends_at: int, slot_minutes: int) -> list[tuple[i
         raise UserError("The LAN must end after it starts.")
     if slot_minutes < MIN_SLOT_MINUTES:
         raise UserError(f"A time box must be at least {MIN_SLOT_MINUTES} minutes.")
-    boxes = segment(starts_at, ends_at, slot_minutes * 60)
-    if len(boxes) > MAX_SLOTS:
-        raise UserError(f"That would make {len(boxes)} time boxes; the most is {MAX_SLOTS}.")
-    return boxes
+    length = slot_minutes * 60
+    count = -(-(ends_at - starts_at) // length)  # counted before building, so huge ranges stay cheap
+    if count > MAX_SLOTS:
+        raise UserError(f"That would make {count} time boxes; the most is {MAX_SLOTS}.")
+    return segment(starts_at, ends_at, length)
 
 
 def set_outline(
@@ -1111,8 +1161,9 @@ def due_phase_change(
 
 
 def end_session(conn: sqlite3.Connection, session: Session, now: int) -> Session:
-    conn.execute("UPDATE sessions SET ended_at = ? WHERE id = ?", (now, session.id))
-    return _set_phase(conn, session, Phase.ENDED)
+    if session.phase is Phase.ENDED:
+        raise PhaseChanged(f"**{session.name}** has already ended.")
+    return _set_phase(conn, session, Phase.ENDED, ended_at=now)
 
 
 # --- feedback on the whole LAN --------------------------------------------

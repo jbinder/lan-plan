@@ -71,3 +71,15 @@ def test_slot_minutes_default_and_minimum():
     assert Config.from_env({"DISCORD_TOKEN": "x"}).slot_minutes == 60
     with pytest.raises(ConfigError, match="SLOT_MINUTES"):
         Config.from_env({"DISCORD_TOKEN": "x", "SLOT_MINUTES": "2"})
+
+
+@pytest.mark.parametrize("text", ["9999-12-31 00:00", "0001-01-01 00:00", "01.01.2099 12:00"])
+def test_parse_start_rejects_far_away_dates(text):
+    with pytest.raises(UserError, match="too far away"):
+        parse_start(text, BERLIN, NOW)
+
+
+def test_parse_end_rejects_far_away_dates():
+    start = parse_start("2026-12-27 14:00", BERLIN, NOW)
+    with pytest.raises(UserError, match="too far away"):
+        parse_end("9999-12-31 00:00", start)

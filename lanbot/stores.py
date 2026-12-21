@@ -32,6 +32,9 @@ PER_STORE = 5
 TIMEOUT_SECONDS = 2.0
 CACHE_SECONDS = 3600
 CACHE_SIZE = 500
+FAILED_CACHE_SECONDS = 60
+MAX_CONCURRENT = 4
+RATE_LIMIT_PAUSE_SECONDS = 60
 MAX_TITLE = 80
 
 
@@ -182,14 +185,18 @@ def parse_steam_details(data: object, app_id: int) -> StoreHit | None:
 
 
 class StoreSearch:
-    """Searches Steam and GOG at once, with a small in-memory cache."""
+    """Searches Steam and GOG at once, gently: everything is cached, failures too,
+    identical searches share one request, and few requests run at once."""
 
     def __init__(self) -> None:
         self._http: aiohttp.ClientSession | None = None
-        self._cache: dict[str, tuple[float, list[StoreHit]]] = {}
+        self._cache: dict[str, tuple[float, list[StoreHit]]] = {}  # term -> (expires, hits)
+        self._pending: dict[str, asyncio.Future] = {}
         # Hits offered recently, by link: a picked choice only carries the link.
         self._offered: dict[str, StoreHit] = {}
-        self._detailed: dict[str, StoreHit] = {}
+        self._steam_details: dict[int, tuple[float, StoreHit | None]] = {}  # app id -> (expires, hit)
+        self._limit = asyncio.Semaphore(MAX_CONCURRENT)
+        self._paused_until: dict[str, float] = {}  # endpoint -> time, after "too many requests"
 
     async def close(self) -> None:
         if self._http is not None:
@@ -201,8 +208,17 @@ class StoreSearch:
             return []
         key = term.casefold()
         cached = self._cache.get(key)
-        if cached and time.monotonic() - cached[0] < CACHE_SECONDS:
+        if cached and time.monotonic() < cached[0]:
             return cached[1]
+        task = self._pending.get(key)
+        if task is None:
+            task = asyncio.ensure_future(self._search(term, key))
+            self._pending[key] = task
+            task.add_done_callback(lambda _: self._pending.pop(key, None))
+        # Shielded: a cancelled autocomplete must not cancel a search others wait for.
+        return await asyncio.shield(task)
+
+    async def _search(self, term: str, key: str) -> list[StoreHit]:
         steam, gog = await asyncio.gather(
             self._get(STEAM_SEARCH, {"term": term, "cc": "us", "l": "english"}),
             self._get(GOG_SEARCH, {"query": f"like:{term}", "limit": "20", "productType": "in:game,pack"}),
@@ -210,10 +226,9 @@ class StoreSearch:
         hits = parse_steam(steam, term) + parse_gog(gog, term)
         for hit in hits:
             self._remember(hit)
-        if steam is not None and gog is not None:  # don't cache a failed lookup
-            if len(self._cache) >= CACHE_SIZE:
-                self._cache.pop(next(iter(self._cache)))
-            self._cache[key] = (time.monotonic(), hits)
+        complete = steam is not None and gog is not None
+        # A failed lookup is remembered briefly too, so a struggling store isn't hammered.
+        self._store(self._cache, key, hits, CACHE_SECONDS if complete else FAILED_CACHE_SECONDS)
         return hits
 
     async def resolve(self, url: str, name: str | None = None) -> StoreHit | None:
@@ -223,26 +238,30 @@ class StoreSearch:
         GOG games come from a recent search, or from searching for `name`.
         """
         url = url.strip()
-        if url in self._detailed:
-            return self._detailed[url]
         app_id = steam_app_id(url)
         if app_id is None:
             if url not in self._offered and name and url.startswith(GOG_PREFIX):
                 await self.search(name)
             return self._offered.get(url)
-        hit = parse_steam_details(
-            await self._get(
-                STEAM_DETAILS,
-                {"appids": str(app_id), "filters": "basic,genres,categories", "l": "english"},
-            ),
-            app_id,
-        )
-        if hit is None:
-            return self._offered.get(STEAM_APP.format(id=app_id))  # name only, if offered
-        if len(self._detailed) >= CACHE_SIZE:
-            self._detailed.pop(next(iter(self._detailed)))
-        self._detailed[url] = hit
-        return hit
+        cached = self._steam_details.get(app_id)
+        if cached and time.monotonic() < cached[0]:
+            hit = cached[1]
+        else:
+            hit = parse_steam_details(
+                await self._get(
+                    STEAM_DETAILS,
+                    {"appids": str(app_id), "filters": "basic,genres,categories", "l": "english"},
+                ),
+                app_id,
+            )
+            self._store(self._steam_details, app_id, hit, CACHE_SECONDS if hit else FAILED_CACHE_SECONDS)
+        return hit or self._offered.get(STEAM_APP.format(id=app_id))  # name only, if offered
+
+    @staticmethod
+    def _store(cache: dict, key: object, value: object, seconds: float) -> None:
+        if key not in cache and len(cache) >= CACHE_SIZE:
+            cache.pop(next(iter(cache)))
+        cache[key] = (time.monotonic() + seconds, value)
 
     def _remember(self, hit: StoreHit) -> None:
         if hit.url not in self._offered and len(self._offered) >= CACHE_SIZE:
@@ -250,13 +269,19 @@ class StoreSearch:
         self._offered[hit.url] = hit
 
     async def _get(self, url: str, params: dict[str, str]) -> object | None:
+        if time.monotonic() < self._paused_until.get(url, 0):
+            return None
         if self._http is None:
             self._http = aiohttp.ClientSession(
                 timeout=aiohttp.ClientTimeout(total=TIMEOUT_SECONDS),
                 headers={"User-Agent": "lanbot (self-hosted Discord bot)"},
             )
         try:
-            async with self._http.get(url, params=params, allow_redirects=False) as response:
+            async with self._limit, self._http.get(url, params=params, allow_redirects=False) as response:
+                if response.status == 429:
+                    log.warning("Store lookup at %s: too many requests; pausing it", url)
+                    self._paused_until[url] = time.monotonic() + RATE_LIMIT_PAUSE_SECONDS
+                    return None
                 if response.status != 200:
                     log.info("Store lookup at %s answered %s", url, response.status)
                     return None

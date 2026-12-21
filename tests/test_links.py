@@ -418,3 +418,52 @@ def test_resolve_gog_link_by_searching_the_name(monkeypatch):
 
     asyncio.run(run())
     assert searched == ["Quake"]
+
+
+@pytest.mark.parametrize("text", ["https://[abc", "https://[::1"])
+def test_malformed_links_get_a_clear_error(text):
+    with pytest.raises(UserError, match="https://"):
+        service.clean_link(text)
+    assert service.clean_image_url(text) is None
+    assert render.store_name(text) in ("link", "")
+
+
+def test_identical_searches_share_one_request_and_failures_are_remembered(monkeypatch):
+    import asyncio
+
+    search = stores.StoreSearch()
+    calls = []
+
+    async def failing_get(url, params):
+        calls.append(url)
+        await asyncio.sleep(0.01)
+        return None  # store unreachable
+
+    monkeypatch.setattr(search, "_get", failing_get)
+
+    async def run():
+        await asyncio.gather(*(search.search("quake") for _ in range(5)))
+        await search.search("Quake")  # same term again, right after the failure
+
+    asyncio.run(run())
+    assert len(calls) == 2  # one Steam and one GOG request in total
+
+
+def test_steam_details_are_cached_by_app_id(monkeypatch):
+    import asyncio
+
+    search = stores.StoreSearch()
+    calls = []
+
+    async def fake_get(url, params):
+        calls.append(params["appids"])
+        return {"813780": {"success": True, "data": {"name": "Age of Empires II"}}}
+
+    monkeypatch.setattr(search, "_get", fake_get)
+
+    async def run():
+        for suffix in ("", "a1", "a2", "Age_of_Empires/"):
+            assert (await search.resolve(STEAM_AOE + suffix)).title == "Age of Empires II"
+
+    asyncio.run(run())
+    assert calls == ["813780"]

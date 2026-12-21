@@ -81,3 +81,10 @@ def test_fetch_prefers_the_largest_version_that_exists(tmp_path, monkeypatch):
     path = asyncio.run(cache.fetch(STEAM_HEADER))
     assert path.read_bytes() == PNG and path == cache.cached(STEAM_HEADER)
     assert asked == images.larger_versions(STEAM_HEADER)  # stopped at the first one found
+
+
+def test_failed_image_is_not_retried_right_away(tmp_path, monkeypatch):
+    cache, asked = make_cache(tmp_path, monkeypatch, None)
+    asyncio.run(cache.fetch(URL))
+    asyncio.run(cache.fetch(URL))
+    assert asked == [URL]
