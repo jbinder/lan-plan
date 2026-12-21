@@ -583,15 +583,29 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     # --- ratings ----------------------------------------------------------
 
-    @bot.tree.command(name="ratings", description="Show how the games played so far were rated")
-    @app_commands.guild_only()
-    async def ratings(interaction: discord.Interaction) -> None:
+    def open_or_latest(interaction: discord.Interaction) -> service.Session:
+        """The open LAN, or else the last one, e.g. to rate missed games after it ended."""
         session = service.open_session(conn, interaction.guild_id)
         if session is None:
             past = service.list_sessions(conn, interaction.guild_id)
             if not past:
                 raise UserError("No LANs yet.")
             session = past[0]
+        return session
+
+    @bot.tree.command(name="myvotes", description="See your own votes and ratings (only you see the answer)")
+    @app_commands.guild_only()
+    async def myvotes(interaction: discord.Interaction) -> None:
+        session = open_or_latest(interaction)
+        mine = service.my_votes(conn, session, interaction.user.id, config.veto_limit)
+        await interaction.response.send_message(
+            embed=render.my_votes(session, mine, config.veto_limit), ephemeral=True
+        )
+
+    @bot.tree.command(name="ratings", description="Show how the games played so far were rated")
+    @app_commands.guild_only()
+    async def ratings(interaction: discord.Interaction) -> None:
+        session = open_or_latest(interaction)
         if session.phase in (Phase.SUGGEST, Phase.PLANNING):
             raise UserError(f"**{session.name}** hasn't started yet.")
         await interaction.response.send_message(

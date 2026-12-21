@@ -772,3 +772,45 @@ def test_require_game_editor(conn, session):
     assert service.require_game_editor(conn, session, "quake", ALICE, False).name == "Quake"
     with pytest.raises(UserError, match="Only whoever suggested"):
         service.require_game_editor(conn, session, "Quake", BOB, False)
+
+
+# --- a player's own votes ---------------------------------------------------------
+
+
+def test_my_votes_before_the_lan(conn, session):
+    quake, doom, unreal = suggest_all(conn, session, "Quake", "Doom", "Unreal")
+    for game, message in ((quake, 11), (doom, 12), (unreal, 13)):
+        service.set_game_message(conn, game.id, message)
+    service.cast_vote(conn, service.get_game(conn, quake.id), BOB, "up", veto_limit=2)
+    service.cast_vote(conn, service.get_game(conn, doom.id), BOB, "veto", veto_limit=2)
+    service.cast_vote(conn, service.get_game(conn, unreal.id), CARL, "down", veto_limit=2)  # not Bob's
+    mine = service.my_votes(conn, session, BOB, veto_limit=2)
+    assert [(g.name, vote) for g, vote in mine.votes] == [("Doom", "veto"), ("Quake", "up"), ("Unreal", None)]
+    assert mine.vetoes_left == 1
+    assert mine.live == [] and mine.ratings == []
+
+
+def test_my_votes_during_the_lan(conn, session):
+    suggest_all(conn, session, "Quake", "Doom")
+    session = to_planning(conn, session)
+    session = to_playing(conn, session)
+    first, second = service.slots(conn, session)
+    service.set_vote_message(conn, first, 21)
+    doom = service.find_game(conn, session, "Doom")
+    service.cast_slot_vote(conn, first.id, BOB, doom.id)
+    [(number, _, pick)] = service.my_votes(conn, session, BOB, 2).live
+    assert (number, pick.name) == (1, "Doom")
+    winner = service.resolve_slot(conn, service.get_slot(conn, first.id), random.Random(1))
+    service.rate(conn, first.id, BOB, 4, NOW, WEEK)
+    mine = service.my_votes(conn, session, BOB, 2)
+    assert mine.live == []  # the vote closed
+    assert [(n, g.name, stars) for n, _, g, stars in mine.ratings] == [(1, winner.name, 4)]
+    assert [(n, stars) for n, _, _, stars in service.my_votes(conn, session, CARL, 2).ratings] == [(1, None)]
+
+
+def test_my_votes_only_counts_this_lan(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    service.set_game_message(conn, quake.id, 11)
+    service.cast_vote(conn, service.get_game(conn, quake.id), BOB, "veto", veto_limit=2)
+    other = service.create_session(conn, 2, 20, "Other", False, NOW)
+    assert service.my_votes(conn, other, BOB, 2) == service.MyVotes([], 2, [], [])

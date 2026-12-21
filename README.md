@@ -110,9 +110,9 @@ This gives the following outline, and the bot posts an announcement at each chan
 
 | Phase | When | Admin | Everyone |
 |---|---|---|---|
-| 💡 Suggestion | from `/lan create` until `suggestions_end` | `/game edit`, `/game remove` | `/suggest`, vote with the buttons, `/ranking` |
+| 💡 Suggestion | from `/lan create` until `suggestions_end` | `/game edit`, `/game remove` | `/suggest`, vote with the buttons, `/ranking`, `/myvotes` |
 | 📋 Planning | until `VOTE_LEAD_MINUTES` before `lan_start` | `/pool add`, `/pool remove`, `/slot …` | `/pool show`, `/slot list` |
-| 🎮 Playing | `lan_start` to `lan_end`, in time boxes of `slot_minutes` | `/slot edit` when a game runs long | vote for the next game, rate each game, `/ratings` |
+| 🎮 Playing | `lan_start` to `lan_end`, in time boxes of `slot_minutes` | `/slot edit` when a game runs long | vote for the next game, rate each game, `/ratings`, `/myvotes` |
 | 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` | rate the LAN, write feedback, rate missed games |
 
 - **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
@@ -128,6 +128,7 @@ This gives the following outline, and the bot posts an announcement at each chan
 - **Game details:** picking a Steam or GOG match, or giving a Steam/GOG link, fills in the official name, the store link, the genre, how it can be played together (LAN, Online, Split screen, Co-op, PvP) and an image for the card. The store image is downloaded once, in the largest version that still shows the game's title, and kept in `data/images/`; clicking it in Discord opens it in full size. For games added without these details, `/game edit game:… refresh:True` fetches them from the game's Steam or GOG link. Steam and GOG don't say how many players a game supports, so `players` is entered by hand. The ranking, pool and live vote show the genre, LAN support and players next to each game.
 - **Links:** the optional link says where to get the game. Its autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot only contacts Steam's and GOG's own addresses, and only downloads images from their image servers.
 - **Voting:** 👍 and 👎 under each card. Clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game.
+- **Your own votes:** the vote buttons look the same for everyone, so `/myvotes` shows you, and only you, which games you haven't voted on yet, your 👍 / 👎 / ⛔ votes and how many vetoes you have left. Each game links to its card.
 - **Vetoes:** ⛔ is a strong vote against. Each player has `VETO_LIMIT` vetoes per LAN (2 by default), and `VETO_THRESHOLD` vetoes (1 by default) knock a game out.
 - **Earlier ratings:** a game rated at earlier LANs shows those ratings on its card.
 - **Fixing games:** `/game edit` renames a game or changes its link or players, and updates its card. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both during this phase; admins can do it at any time.
@@ -148,7 +149,7 @@ This gives the following outline, and the bot posts an announcement at each chan
 - **Live vote:** the vote for the first time box opens when the playing phase starts. The vote message has a button for each pool game not played yet, with earlier ratings next to the names. Each player has one vote; clicking it again removes it.
 - **Winner:** when a time box starts, the vote closes and the bot announces the game, with its link. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins. No game is played twice.
 - **Rate, then vote:** `VOTE_LEAD_MINUTES` before a time box ends, the bot first posts the rating for the current game (1–5 ⭐), then opens the vote for the next box.
-- **Ratings:** anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far.
+- **Ratings:** anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far; `/myvotes` shows your pick in the open live vote and the games you haven't rated yet, with links.
 - **When a game runs long:** `/slot edit` changes the end of the running box, and the later boxes shift with it.
 - **Restarts are fine:** the bot keeps its state in the database and catches up on any time boxes it missed.
 

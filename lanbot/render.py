@@ -11,6 +11,7 @@ from .service import (
     PHASE_LABEL,
     Feedback,
     Game,
+    MyVotes,
     Phase,
     RankedGame,
     RatingSummary,
@@ -303,6 +304,45 @@ def ratings(session: Session, played: list[tuple[Slot, Game, RatingSummary]], ti
         for i, (slot, game, summary) in enumerate(ordered, start=1)
     ] or ["No games played yet."]
     return discord.Embed(title=title, description=clip(lines), colour=GREEN)
+
+
+VOTE_GROUPS = (
+    (None, "🔲 Not voted yet"),
+    ("up", "👍 Up"),
+    ("down", "👎 Down"),
+    ("veto", "⛔ Veto"),
+)
+
+
+def my_votes(session: Session, mine: MyVotes, veto_limit: int) -> discord.Embed:
+    """A player's own votes and ratings, sent only to them. Names link to where to vote."""
+
+    def card(game: Game) -> str:
+        return f"[{esc(game.name)}]({message_link(session, game.message_id)})"
+
+    lines: list[str] = []
+    voting_open = session.phase is Phase.SUGGEST
+    if mine.votes:
+        if not voting_open:
+            lines += ["*Suggestions are closed; these are the votes you gave.*", ""]
+        for kind, label in VOTE_GROUPS:
+            games = [g for g, vote in mine.votes if vote == kind]
+            if games:
+                lines += [f"**{label}** ({len(games)})", ", ".join(card(g) for g in games), ""]
+        if voting_open:
+            lines += [f"Vetoes left: **{mine.vetoes_left}** of {veto_limit}", ""]
+    for number, slot, pick in mine.live:
+        link = message_link(session, slot.vote_message_id)
+        choice = f"**{esc(pick.name)}**" if pick else "not voted yet"
+        lines += [f"🗳️ **Live vote, time box #{number}:** {choice} · [vote]({link})", ""]
+    if mine.ratings:
+        lines.append("**⭐ Your ratings**")
+        for number, slot, game, given in mine.ratings:
+            rate = f" · [rate]({message_link(session, slot.rating_message_id)})" if slot.rating_message_id else ""
+            lines.append(f"#{number} {esc(game.name)}: {'⭐' * given if given else 'not rated yet'}{rate}")
+    if not lines:
+        lines = ["Nothing to vote on yet. Suggest a game with `/suggest`."]
+    return discord.Embed(title=f"Your votes for {session.name}", description=clip(lines), colour=BLURPLE)
 
 
 def status(

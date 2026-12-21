@@ -1129,6 +1129,52 @@ def played(conn: sqlite3.Connection, session: Session) -> list[tuple[Slot, Game,
     return result
 
 
+@dataclass(frozen=True)
+class MyVotes:
+    """One player's votes and ratings in a LAN, for their personal overview."""
+
+    votes: list[tuple[Game, str | None]]  # each suggested game and this player's vote, if any
+    vetoes_left: int
+    live: list[tuple[int, Slot, Game | None]]  # open live votes: (time box number, slot, my pick)
+    ratings: list[tuple[int, Slot, Game, int | None]]  # played games: (number, slot, game, my stars)
+
+
+def my_votes(conn: sqlite3.Connection, session: Session, user_id: int, veto_limit: int) -> MyVotes:
+    mine = dict(
+        conn.execute(
+            "SELECT v.game_id, v.kind FROM votes v JOIN games g ON g.id = v.game_id"
+            " WHERE g.session_id = ? AND v.user_id = ?",
+            (session.id, user_id),
+        ).fetchall()
+    )
+    # Only games with a card can be voted on; games added straight to the pool can't.
+    cards = [
+        Game.from_row(r)
+        for r in conn.execute(
+            "SELECT * FROM games WHERE session_id = ? AND message_id IS NOT NULL ORDER BY name COLLATE NOCASE",
+            (session.id,),
+        )
+    ]
+    live, rated = [], []
+    for number, slot in enumerate(slots(conn, session), start=1):
+        if slot.vote_open:
+            row = conn.execute(
+                "SELECT game_id FROM slot_votes WHERE slot_id = ? AND user_id = ?", (slot.id, user_id)
+            ).fetchone()
+            live.append((number, slot, get_game(conn, row["game_id"]) if row else None))
+        if slot.game_id is not None:
+            row = conn.execute(
+                "SELECT stars FROM ratings WHERE slot_id = ? AND user_id = ?", (slot.id, user_id)
+            ).fetchone()
+            rated.append((number, slot, get_game(conn, slot.game_id), row["stars"] if row else None))
+    return MyVotes(
+        votes=[(g, mine.get(g.id)) for g in cards],
+        vetoes_left=max(0, veto_limit - vetoes_used(conn, session, user_id)),
+        live=live,
+        ratings=rated,
+    )
+
+
 def mark_start_warned(conn: sqlite3.Connection, session: Session) -> None:
     conn.execute("UPDATE sessions SET start_warned = 1 WHERE id = ?", (session.id,))
 

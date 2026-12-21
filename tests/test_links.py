@@ -467,3 +467,16 @@ def test_steam_details_are_cached_by_app_id(monkeypatch):
 
     asyncio.run(run())
     assert calls == ["813780"]
+
+
+def test_my_votes_embed_groups_and_links(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    doom = service.suggest(conn, session, ALICE, "Doom")
+    service.set_game_message(conn, quake.id, 11)
+    service.set_game_message(conn, doom.id, 12)
+    service.cast_vote(conn, service.get_game(conn, quake.id), BOB, "up", veto_limit=2)
+    embed = render.my_votes(session, service.my_votes(conn, session, BOB, 2), 2)
+    text = embed.description
+    assert text.index("Not voted yet") < text.index("👍 Up")
+    assert f"[Doom](https://discord.com/channels/{GUILD}/10/12)" in text
+    assert "Vetoes left: **2** of 2" in text
