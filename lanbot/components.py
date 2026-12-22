@@ -89,6 +89,41 @@ class Rate(
         await interaction.client.handle_rating(interaction, self.slot_id, self.stars)
 
 
+LENGTH_BUTTONS = {
+    "short": ("⏱", "Too short"),
+    "right": ("👌", "Just right"),
+    "long": ("🐢", "Too long"),
+}
+
+
+class LengthVote(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"lan:l:(?P<slot>\d+):(?P<verdict>short|right|long)",
+):
+    """Under the rating: was the game's time box too short, right or too long?"""
+
+    def __init__(self, slot_id: int, verdict: str) -> None:
+        emoji, label = LENGTH_BUTTONS[verdict]
+        super().__init__(
+            discord.ui.Button(
+                emoji=emoji,
+                label=label,
+                style=discord.ButtonStyle.secondary,
+                row=1,
+                custom_id=f"lan:l:{slot_id}:{verdict}",
+            )
+        )
+        self.slot_id = slot_id
+        self.verdict = verdict
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):  # noqa: ANN001
+        return cls(int(match["slot"]), match["verdict"])
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.client.handle_length_vote(interaction, self.slot_id, self.verdict)
+
+
 class LanRate(
     discord.ui.DynamicItem[discord.ui.Button],
     template=r"lan:f:(?P<session>\d+):(?P<stars>[1-5])",
@@ -152,4 +187,4 @@ class FeedbackModal(discord.ui.Modal, title="Feedback for the LAN"):
         await interaction.client.handle_feedback_text(interaction, self.session_id, self.text.value)
 
 
-ALL_DYNAMIC_ITEMS = (SuggestionVote, SlotVote, Rate, LanRate, FeedbackComment)
+ALL_DYNAMIC_ITEMS = (SuggestionVote, SlotVote, Rate, LengthVote, LanRate, FeedbackComment)

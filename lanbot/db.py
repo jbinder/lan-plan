@@ -42,6 +42,7 @@ CREATE TABLE IF NOT EXISTS games (
     modes        TEXT,
     image_url    TEXT,
     max_players  INTEGER,
+    play_minutes INTEGER,
     card_version INTEGER NOT NULL DEFAULT 0,
     UNIQUE (session_id, norm_name)
 );
@@ -61,7 +62,11 @@ CREATE TABLE IF NOT EXISTS slots (
     game_id           INTEGER REFERENCES games (id),
     resolved          INTEGER NOT NULL DEFAULT 0,
     vote_message_id   INTEGER,
-    rating_message_id INTEGER
+    rating_message_id INTEGER,
+    -- The game length the box was fitted to when its game was picked.
+    fitted_minutes    INTEGER,
+    -- 1 once the box's end was changed while its game ran (/slot edit, /slot next).
+    adjusted          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS slot_votes (
@@ -75,6 +80,14 @@ CREATE TABLE IF NOT EXISTS ratings (
     slot_id INTEGER NOT NULL REFERENCES slots (id),
     user_id INTEGER NOT NULL,
     stars   INTEGER NOT NULL CHECK (stars BETWEEN 1 AND 5),
+    PRIMARY KEY (slot_id, user_id)
+);
+
+-- Players' verdict on how long a played game's time box was.
+CREATE TABLE IF NOT EXISTS slot_lengths (
+    slot_id INTEGER NOT NULL REFERENCES slots (id),
+    user_id INTEGER NOT NULL,
+    verdict TEXT    NOT NULL CHECK (verdict IN ('short', 'right', 'long')),
     PRIMARY KEY (slot_id, user_id)
 );
 
@@ -124,6 +137,9 @@ _ADDED_COLUMNS = [
     ("games", "image_url", "TEXT"),
     ("games", "max_players", "INTEGER"),
     ("games", "card_version", "INTEGER NOT NULL DEFAULT 0"),
+    ("games", "play_minutes", "INTEGER"),
+    ("slots", "fitted_minutes", "INTEGER"),
+    ("slots", "adjusted", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 

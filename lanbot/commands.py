@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 
 import discord
@@ -14,10 +15,12 @@ from .timeparse import parse_end, parse_start
 
 LINK_HELP = "Where to get it: pick a Steam/GOG match or paste any link."
 PLAYERS_HELP = "Most players who can play together"
+LENGTH_HELP = "Usual play time in minutes, e.g. 90; the game's time box takes this length"
 
 # Module level: discord.py resolves command annotations in the module's globals.
 SlotMinutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, 1440]
 Players = app_commands.Range[int, 1, service.MAX_PLAYERS]
+Minutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, service.MAX_PLAY_MINUTES]
 
 
 def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a cycle
@@ -260,7 +263,8 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         return text.strip().casefold().startswith(("http://", "https://"))
 
     async def lookup(
-        game: str | None, link: str | None, players: int | None = None, name: str | None = None
+        game: str | None, link: str | None, players: int | None = None, name: str | None = None,
+        length: int | None = None,
     ) -> tuple[str | None, service.Details]:
         """The game's name and details, using Steam/GOG where a store link is involved.
 
@@ -278,12 +282,9 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             game = hit.title
         elif link and bot.stores is not None:
             hit = await bot.stores.resolve(link, name)  # None for other sites, which is fine
-        details = service.Details(link=link or (hit.url if hit else None), max_players=players)
+        details = service.Details(link=link or (hit.url if hit else None), max_players=players, play_minutes=length)
         if hit is not None:
-            details = service.Details(
-                link=details.link, genres=hit.genres, modes=hit.modes,
-                image_url=hit.image_url, max_players=players,
-            )
+            details = replace(details, genres=hit.genres, modes=hit.modes, image_url=hit.image_url)
         return game, details
 
     async def game_choices(
@@ -308,16 +309,18 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     @bot.tree.command(name="suggest", description="Suggest a game for the LAN")
     @app_commands.describe(
-        game="Name of the game, or pick a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP
+        game="Name of the game, or pick a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP,
+        length=LENGTH_HELP,
     )
     @app_commands.guild_only()
     async def suggest(
-        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None
+        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None,
+        length: Minutes | None = None,
     ) -> None:
         session = session_of(interaction)
         service.require_phase(session, Phase.SUGGEST)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
-        game, details = await lookup(game, link, players)
+        game, details = await lookup(game, link, players, length=length)
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         existing = service.find_game(conn, session, game)
         if existing is not None and existing.message_id and session.phase is Phase.SUGGEST:
@@ -377,14 +380,16 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         name="game", description="Change or remove a game of this LAN", guild_only=True
     )
 
-    @game_group.command(name="edit", description="Rename a game or change its link or players (who suggested it, or admins)")
+    @game_group.command(name="edit", description="Rename a game or change its link, players or length (suggester or admins)")
     @app_commands.describe(
         game="A game of this LAN",
         name="New name",
         link="Where to get it. A Steam/GOG link also fills in genre, modes and image.",
         players=PLAYERS_HELP,
+        length=LENGTH_HELP,
         remove_link="Remove the game's link",
         remove_players="Remove the number of players",
+        remove_length="Remove the length; its time box then keeps the LAN's box length",
         refresh="Fill in genre, modes and image again from the game's Steam/GOG link",
     )
     async def game_edit(
@@ -393,8 +398,10 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         name: str | None = None,
         link: str | None = None,
         players: Players | None = None,
+        length: Minutes | None = None,
         remove_link: bool = False,
         remove_players: bool = False,
+        remove_length: bool = False,
         refresh: bool = False,
     ) -> None:
         session = session_of(interaction)
@@ -405,7 +412,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             link = current.link
             if not link:
                 raise UserError("This game has no Steam or GOG link to look up. Give one under `link`.")
-        _, details = await lookup(None, link, players, current.name)
+        _, details = await lookup(None, link, players, current.name, length)
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         if refresh and not (details.genres or details.modes or details.image_url):
             raise UserError(
@@ -415,6 +422,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         changed = service.edit_game(
             conn, session, game, interaction.user.id, is_admin(interaction),
             new_name=name, details=details, remove_link=remove_link, remove_players=remove_players,
+            remove_length=remove_length,
         )
         await bot.images.fetch(changed.image_url)
         summary = " · ".join(p for p in (render.get_it(changed), render.details_line(changed)) if p)
@@ -453,6 +461,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 session,
                 service.ranking(conn, session, config.veto_threshold),
                 service.past_ratings(conn, session),
+                service.past_lengths(conn, session),
             )
         )
 
@@ -466,16 +475,18 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     @pool.command(name="add", description="Add any game to the pool, suggested or not (planning phase)")
     @app_commands.describe(
-        game="A suggested game, any other game, or a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP
+        game="A suggested game, any other game, or a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP,
+        length=LENGTH_HELP,
     )
     async def pool_add(
-        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None
+        interaction: discord.Interaction, game: str, link: str | None = None, players: Players | None = None,
+        length: Minutes | None = None,
     ) -> None:
         require_admin(interaction)
         session = session_of(interaction)
         service.require_phase(session, Phase.PLANNING)
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
-        game, details = await lookup(game, link, players)
+        game, details = await lookup(game, link, players, length=length)
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         added = service.pool_add(conn, session, interaction.user.id, game, config.pool_size, details)
         await interaction.followup.send(
@@ -564,6 +575,22 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         await interaction.response.send_message(
             f"Updated time box #{number}.", embed=bot.schedule_embed(session), ephemeral=True
         )
+
+    @slot.command(name="next", description="Finish the running game early: rating and next vote now")
+    async def slot_next(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        lead = config.vote_lead_minutes
+        finished = service.finish_current(
+            conn, session, int(time.time()), lead * 60, bot.default_slot_minutes(session)
+        )
+        await interaction.response.send_message(
+            f"⏭️ The current game ends {render.ts(finished.ends_at, 'R')}; the next one starts then. "
+            "Rating and vote come now.",
+            embed=bot.schedule_embed(session),
+            ephemeral=True,
+        )
+        await bot.tick()
 
     @slot.command(name="list", description="Show the schedule")
     async def slot_list(interaction: discord.Interaction) -> None:

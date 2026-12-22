@@ -112,7 +112,7 @@ This gives the following outline, and the bot posts an announcement at each chan
 |---|---|---|---|
 | 💡 Suggestion | from `/lan create` until `suggestions_end` | `/game edit`, `/game remove` | `/suggest`, vote with the buttons, `/ranking`, `/myvotes` |
 | 📋 Planning | until `VOTE_LEAD_MINUTES` before `lan_start` | `/pool add`, `/pool remove`, `/slot …` | `/pool show`, `/slot list` |
-| 🎮 Playing | `lan_start` to `lan_end`, in time boxes of `slot_minutes` | `/slot edit` when a game runs long | vote for the next game, rate each game, `/ratings`, `/myvotes` |
+| 🎮 Playing | `lan_start` to `lan_end`, in time boxes fitted to each game's length | `/slot edit` when a game runs long, `/slot next` to finish one early | vote for the next game, rate each game, `/ratings`, `/myvotes` |
 | 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` | rate the LAN, write feedback, rate missed games |
 
 - **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
@@ -124,20 +124,21 @@ This gives the following outline, and the bot posts an announcement at each chan
 
 ### 1. 💡 Suggestion
 
-- **Suggesting:** `/suggest game:… [link:…] [players:…]` posts a card for the game with vote buttons. The game name autocompletes from games already suggested and from earlier LANs, which avoids duplicates, and below them from 🛒 Steam and GOG. Suggesting a game that's already on the list replies with a link to its card instead. Each player can suggest up to 10 games per LAN, and a LAN holds up to 100.
+- **Suggesting:** `/suggest game:… [link:…] [players:…] [length:…]` posts a card for the game with vote buttons. The game name autocompletes from games already suggested and from earlier LANs, which avoids duplicates, and below them from 🛒 Steam and GOG. Suggesting a game that's already on the list replies with a link to its card instead. Each player can suggest up to 10 games per LAN, and a LAN holds up to 100.
 - **Game details:** picking a Steam or GOG match, or giving a Steam/GOG link, fills in the official name, the store link, the genre, how it can be played together (LAN, Online, Split screen, Co-op, PvP) and an image for the card. The store image is downloaded once, in the largest version that still shows the game's title, and kept in `data/images/`; clicking it in Discord opens it in full size. For games added without these details, `/game edit game:… refresh:True` fetches them from the game's Steam or GOG link. Steam and GOG don't say how many players a game supports, so `players` is entered by hand. The ranking, pool and live vote show the genre, LAN support and players next to each game.
+- **Game length:** `length` is how long the game is usually played, in minutes (5 to 1440), e.g. 180 for a strategy game and 45 for a shooter. When the game is picked during the LAN, its time box takes this length (see [Playing](#3--playing)). Lengths are learned: a game played at an earlier LAN on this server starts with the time it really took there, rounded to 5 minutes, and its card shows that time along with what players said about it ("1 h 50 min at 2 earlier LANs, 3× too long"). The ranking, pool and live vote show the length too. `/game edit length:…` changes it, `remove_length:true` removes it; without a length the game's box keeps the LAN's box length.
 - **Links:** the optional link says where to get the game. Its autocomplete looks up the game's name on Steam and GOG, but you can paste any http(s) link instead. Links are shown with the store's name, or the site's address for other sites, so it's clear where they lead. The bot only contacts Steam's and GOG's own addresses, and only downloads images from their image servers.
 - **Voting:** 👍 and 👎 under each card. Clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game. The card shows who voted 👍 and 👎 (by their name on the server, as plain text that never pings and shows the same on desktop and mobile), so you can spot your own vote: in one column per vote for up to 10 voters, and in one line per vote above that, so the card doesn't grow too tall. Vetoes only show their count.
 - **Your own votes:** `/myvotes` shows you, and only you, which games you haven't voted on yet, your 👍 / 👎 / ⛔ votes and how many vetoes you have left. Each game links to its card.
 - **Vetoes:** ⛔ is a strong vote against. Each player has `VETO_LIMIT` vetoes per LAN (2 by default), and `VETO_THRESHOLD` vetoes (1 by default) knock a game out.
 - **Earlier ratings:** a game rated at earlier LANs shows those ratings on its card.
-- **Fixing games:** `/game edit` renames a game or changes its link or players, and updates its card. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both during this phase; admins can do it at any time.
+- **Fixing games:** `/game edit` renames a game or changes its link, players or length, and updates its card. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both during this phase; admins can do it at any time.
 - **Ranking:** `/ranking` lists the games by score (👍 − 👎), with vetoed games at the end.
 
 ### 2. 📋 Planning
 
 - **The pool:** when planning starts, the pool is filled with games that aren't vetoed and have a score of 0 or more, best first, up to `POOL_SIZE`. Only pool games can be voted on during the LAN.
-- **Adjusting the pool:** admins use `/pool add` and `/pool remove`. `/pool add` takes any game, also one nobody suggested, with an optional link. `/pool show` shows the pool with scores and earlier ratings.
+- **Adjusting the pool:** admins use `/pool add` and `/pool remove`. `/pool add` takes any game, also one nobody suggested, with an optional link, players and length. `/pool show` shows the pool with scores and earlier ratings.
 - **The schedule:** `/slot list` shows the time boxes. Admins change them with:
   - `/slot edit number:3 end:16:30` changes one box. By default (`shift_following:true`) every later box moves by the same amount. Give `start` alone to move a box and keep its length.
   - `/slot add start:… [end]` adds a box. Without `end`, it lasts the LAN's box length.
@@ -148,9 +149,10 @@ This gives the following outline, and the bot posts an announcement at each chan
 
 - **Live vote:** the vote for the first time box opens when the playing phase starts. The vote message has a button for each pool game not played yet, with earlier ratings next to the names. Each player has one vote; clicking it again removes it.
 - **Winner:** when a time box starts, the vote closes and the bot announces the game, with its link. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins. No game is played twice.
-- **Rate, then vote:** `VOTE_LEAD_MINUTES` before a time box ends, the bot first posts the rating for the current game (1–5 ⭐), then opens the vote for the next box.
+- **The box fits the game:** if the winner has a length, its time box takes that length and every later box moves by the difference, so breaks keep their length. Boxes moved past the LAN's end are dropped and the last one ends with the LAN; time freed by a shorter game gets new boxes of the LAN's box length. The announcement says when later boxes moved.
+- **Rate, then vote:** `VOTE_LEAD_MINUTES` before a time box ends, the bot first posts the rating for the current game (1–5 ⭐), then opens the vote for the next box. The rating also asks whether the time was ⏱ too short, 👌 just right or 🐢 too long; later LANs show the answers next to the game's length.
 - **Ratings:** anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far; `/myvotes` shows your pick in the open live vote and the games you haven't rated yet, with links.
-- **When a game runs long:** `/slot edit` changes the end of the running box, and the later boxes shift with it.
+- **When a game runs long or ends early:** `/slot edit` changes the end of the running box, and the later boxes shift with it. `/slot next` finishes the running game early: the rating and the next vote come right away, and the next game starts `VOTE_LEAD_MINUTES` later. Either way, the time the game really took is what later LANs learn. They learn only from boxes that were fitted to a game's length or changed while it ran, since an untouched default box says nothing about the game, and not from boxes cut short by the LAN's end or by ending the LAN early.
 - **Restarts are fine:** the bot keeps its state in the database and catches up on any time boxes it missed.
 
 ### 4. 🏁 Ended

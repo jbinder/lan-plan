@@ -167,3 +167,34 @@ def test_name_lookup_stops_when_discord_refuses(bot, monkeypatch):
     asyncio.run(bot.fill_in_names())
     assert service.names(bot.conn, 1) == {7: "Seven"}
     assert guild.fetched == [8]
+
+
+def test_scheduler_announces_a_fitted_box_and_plans_the_rest_next_round(bot, monkeypatch):
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW - 7 * 86400)
+    service.suggest(bot.conn, session, 7, "Civ", service.Details(play_minutes=90))
+    session = service.get_session(bot.conn, session.id)
+    service.set_schedule(bot.conn, session, NOW, NOW + 4 * 3600, 60)
+    session = service.start_playing(bot.conn, service.close_suggestions(bot.conn, session, 1, 20))
+    sent = []
+
+    class Channel:
+        async def send(self, content=None, **kwargs):
+            sent.append(content)
+            return SimpleNamespace(id=len(sent))
+
+    async def channel_for(session):
+        return Channel()
+
+    async def no_attach(session):
+        return False
+
+    async def no_fetch(url):
+        return None
+
+    monkeypatch.setattr(bot, "channel_for", channel_for)
+    monkeypatch.setattr(bot, "can_attach", no_attach)
+    monkeypatch.setattr(bot.images, "fetch", no_fetch)
+    asyncio.run(bot.run_session(session, NOW))
+    assert len(sent) == 1 and "later time boxes move by +30 min" in sent[0]
+    starts = [(s.starts_at - NOW) // 60 for s in service.slots(bot.conn, session)]
+    assert starts == [0, 90, 150, 210]

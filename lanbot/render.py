@@ -6,12 +6,14 @@ from urllib.parse import urlsplit
 
 import discord
 
-from .components import FeedbackComment, LanRate, Rate, SlotVote, SuggestionVote
+from .components import FeedbackComment, LanRate, LengthVote, Rate, SlotVote, SuggestionVote
 from .service import (
     PHASE_LABEL,
     Feedback,
     Game,
+    LENGTH_VERDICTS,
     MyVotes,
+    PastLength,
     Phase,
     RankedGame,
     RatingSummary,
@@ -25,6 +27,8 @@ from .service import (
 PastRatings = dict[str, tuple[float, int]]
 # Players' saved display names: {user id: name}.
 Names = dict[int, str]
+# Play times from earlier LANs: {normalized name: PastLength}.
+PastLengths = dict[str, PastLength]
 
 BLURPLE = discord.Colour.blurple()
 GREEN = discord.Colour.green()
@@ -64,6 +68,32 @@ def past(game: Game, past_ratings: PastRatings) -> str:
     """` · ⭐ 4.2 earlier` if the game was rated at earlier LANs, else empty."""
     found = past_ratings.get(normalize(game.name))
     return f" · ⭐ {found[0]:.1f} earlier" if found else ""
+
+
+def length_label(minutes: float) -> str:
+    """90 -> "1 h 30 min", 120 -> "2 h", 45 -> "45 min"."""
+    hours, rest = divmod(round(minutes), 60)
+    if not hours:
+        return f"{rest} min"
+    return f"{hours} h" + (f" {rest} min" if rest else "")
+
+
+def length_history(found: PastLength) -> str:
+    """"1 h 50 min at 2 earlier LANs, 3× too long"; empty if nothing is known."""
+    parts = []
+    if found.minutes is not None:
+        parts.append(f"{length_label(found.minutes)} at {found.lans} earlier LAN{'s' if found.lans != 1 else ''}")
+    said = [f"{getattr(found, k)}× {label}" for k, label in LENGTH_VERDICTS.items() if getattr(found, k)]
+    if said:
+        parts.append(", ".join(said) if parts else "earlier: " + ", ".join(said))
+    return ", ".join(parts)
+
+
+def past_length(game: Game, past_lengths: PastLengths | None) -> str:
+    """` · ⏱ 1 h 50 min at 2 earlier LANs` for lists, else empty."""
+    found = (past_lengths or {}).get(normalize(game.name))
+    text = length_history(found) if found else ""
+    return f" · ⏱ {text}" if text else ""
 
 
 STORE_NAMES = {
@@ -119,6 +149,8 @@ def details_line(game: Game) -> str:
         parts.append(f"🔌 {discord.utils.escape_markdown(game.modes)}")
     if game.max_players:
         parts.append(f"👥 up to {game.max_players}")
+    if game.play_minutes:
+        parts.append(f"⏱ ~{length_label(game.play_minutes)}")
     return " · ".join(parts)
 
 
@@ -131,6 +163,8 @@ def brief(game: Game) -> str:
         parts.append("LAN")
     if game.max_players:
         parts.append(f"👥 {game.max_players}")
+    if game.play_minutes:
+        parts.append(f"⏱ {length_label(game.play_minutes)}")
     return "".join(f" · {p}" for p in parts)
 
 
@@ -193,6 +227,7 @@ def suggestion(
     image: str | None = None,
     voters: dict[str, list[int]] | None = None,
     names: Names | None = None,
+    lengths: PastLength | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
     names = names or {}
     lines = [f"Suggested by {who(game.suggested_by, names)}"]
@@ -209,6 +244,8 @@ def suggestion(
     if history:
         earlier = ", ".join(f"{name} {stars(avg)} ({n})" for name, avg, n in history)
         lines += ["", f"Earlier LANs: {earlier}"]
+    if lengths and length_history(lengths):
+        lines += ([] if history else [""]) + [f"Play time: {length_history(lengths)}"]
     embed = discord.Embed(
         title=f"🎮 {game.name}",
         url=game.link,
@@ -226,7 +263,9 @@ def suggestion(
     return embed, view
 
 
-def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRatings) -> discord.Embed:
+def ranking(
+    session: Session, ranked: list[RankedGame], past_ratings: PastRatings, past_lengths: PastLengths | None = None
+) -> discord.Embed:
     lines = []
     place = 0
     for r in ranked:
@@ -235,7 +274,7 @@ def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRating
         place += 1
         lines.append(
             f"**{place}.** {named(r.game)}: {r.tally.score:+d} (👍 {r.tally.up} 👎 {r.tally.down})"
-            + past(r.game, past_ratings) + brief(r.game)
+            + past(r.game, past_ratings) + brief(r.game) + past_length(r.game, past_lengths)
         )
     vetoed = [esc(r.game.name) for r in ranked if r.vetoed]
     if vetoed:
@@ -248,9 +287,11 @@ def ranking(session: Session, ranked: list[RankedGame], past_ratings: PastRating
 def pool(
     session: Session, games: list[Game], scores: dict[int, Tally], size: int,
     past_ratings: PastRatings,
+    past_lengths: PastLengths | None = None,
 ) -> discord.Embed:
     lines = [
-        f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}{brief(g)}" for g in games
+        f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}{brief(g)}{past_length(g, past_lengths)}"
+        for g in games
     ] or ["The pool is empty. Add games with `/pool add`."]
     return discord.Embed(
         title=f"Game pool for {session.name} ({len(games)}/{size})",
@@ -283,6 +324,7 @@ def slot_vote(
     counts: dict[int, int],
     past_ratings: PastRatings,
     winner: Game | None = None,
+    past_lengths: PastLengths | None = None,
 ) -> tuple[discord.Embed, discord.ui.View | None]:
     closed = winner is not None or slot.resolved
     lines = [f"Time box **#{number}**: {slot_range(slot)}", ""]
@@ -290,7 +332,9 @@ def slot_vote(
         lines.append("No games left in the pool.")
     for g in sorted(options, key=lambda g: (-counts.get(g.id, 0), g.name.casefold())):
         mark = "🏆 " if winner and g.id == winner.id else ""
-        lines.append(f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}{brief(g)}")
+        lines.append(
+            f"{mark}{named(g)}: {counts.get(g.id, 0)}{past(g, past_ratings)}{brief(g)}{past_length(g, past_lengths)}"
+        )
     if closed:
         lines += ["", f"Vote closed. Playing **{esc(winner.name)}**." if winner else "Vote closed."]
     else:
@@ -323,11 +367,16 @@ def now_playing(game: Game, image: str | None) -> discord.Embed | None:
     return embed
 
 
-def announcement(number: int, slot: Slot, game: Game | None) -> str:
+def announcement(number: int, slot: Slot, game: Game | None, moved_by: int = 0) -> str:
+    """`moved_by`: seconds the later time boxes moved because the box was fitted to the game."""
     if game is None:
         return f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
     # The link and image follow in the now_playing card.
-    return f"🎮 Time box **#{number}** starts now: **{esc(game.name)}** until {ts(slot.ends_at, 't')}. Have fun!"
+    text = f"🎮 Time box **#{number}** starts now: **{esc(game.name)}** until {ts(slot.ends_at, 't')}. Have fun!"
+    if moved_by:
+        sign = "+" if moved_by > 0 else "−"
+        text += f"\n⏱ The time box fits the game's length; later time boxes move by {sign}{length_label(abs(moved_by) / 60)}."
+    return text
 
 
 def rating(
@@ -337,6 +386,7 @@ def rating(
     public: bool,
     slot: Slot,
     names: Names | None = None,
+    lengths: dict[str, int] | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [
         f"Time box **#{number}** ends {ts(slot.ends_at, 'R')}. How was it?",
@@ -346,11 +396,20 @@ def rating(
     ]
     if public and summary.by_user:
         lines += [""] + [f"{who(user, names or {})} {'⭐' * s}" for user, s in summary.by_user]
-    lines += ["", "You can change your rating until the feedback round after the LAN closes."]
+    said = [f"{lengths[k]}× {label}" for k, label in LENGTH_VERDICTS.items() if (lengths or {}).get(k)]
+    lines += [
+        "",
+        f"⏱ Played {length_label((slot.ends_at - slot.starts_at) / 60)}"
+        + (f": {', '.join(said)}" if said else ". Was that too short or too long?"),
+        "",
+        "You can change your rating until the feedback round after the LAN closes.",
+    ]
     embed = discord.Embed(title=f"⭐ Rate {game.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
     for value in range(1, 6):
         view.add_item(Rate(slot.id, value))
+    for verdict in LENGTH_VERDICTS:
+        view.add_item(LengthVote(slot.id, verdict))
     return embed, view
 
 

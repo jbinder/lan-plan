@@ -218,20 +218,32 @@ class LanBot(discord.Client):
 
         await self._button(interaction, run)
 
-    async def handle_rating(self, interaction: discord.Interaction, slot_id: int, stars: int) -> None:
+    async def _rating_button(self, interaction: discord.Interaction, slot_id: int, save) -> None:  # noqa: ANN001
+        """A button on a rating message: `save(slot_id, user_id, now, feedback_seconds)` stores
+        the click and returns the confirmation; then the message is redrawn."""
+
         async def run() -> None:
             slot = service.get_slot(self.conn, slot_id)
             if slot is None:
                 raise UserError("There is nothing to rate here.")
             session = self.session_for(interaction, slot.session_id)
-            confirmation = service.rate(
-                self.conn, slot_id, interaction.user.id, stars, int(time.time()), self.feedback_seconds
-            )
+            confirmation = save(slot_id, interaction.user.id, int(time.time()), self.feedback_seconds)
             embed, view = self.render_rating(session, slot)
             await interaction.response.edit_message(embed=embed, view=view)
             await interaction.followup.send(confirmation, ephemeral=True)
 
         await self._button(interaction, run)
+
+    async def handle_rating(self, interaction: discord.Interaction, slot_id: int, stars: int) -> None:
+        await self._rating_button(
+            interaction, slot_id, lambda slot, user, now, window: service.rate(self.conn, slot, user, stars, now, window)
+        )
+
+    async def handle_length_vote(self, interaction: discord.Interaction, slot_id: int, verdict: str) -> None:
+        await self._rating_button(
+            interaction, slot_id,
+            lambda slot, user, now, window: service.vote_length(self.conn, slot, user, verdict, now, window),
+        )
 
     @property
     def feedback_seconds(self) -> int:
@@ -295,6 +307,7 @@ class LanBot(discord.Client):
             image=self.image_ref(game, attach),
             voters=service.voters(self.conn, game.id),
             names=self.names(session),
+            lengths=service.past_lengths(self.conn, session).get(service.normalize(game.name)),
         )
 
     # --- game images ------------------------------------------------------
@@ -329,6 +342,7 @@ class LanBot(discord.Client):
             service.candidates(self.conn, session),
             service.slot_vote_counts(self.conn, slot),
             service.past_ratings(self.conn, session),
+            past_lengths=service.past_lengths(self.conn, session),
         )
 
     def render_rating(self, session: Session, slot: Slot):  # noqa: ANN201
@@ -340,6 +354,7 @@ class LanBot(discord.Client):
             session.ratings_public,
             slot,
             self.names(session),
+            service.length_votes(self.conn, slot),
         )
 
     def render_feedback(self, session: Session):  # noqa: ANN201
@@ -358,7 +373,8 @@ class LanBot(discord.Client):
         games = service.pool(self.conn, session)
         scores = {g.id: service.tally(self.conn, g.id) for g in games}
         return render.pool(
-            session, games, scores, self.config.pool_size, service.past_ratings(self.conn, session)
+            session, games, scores, self.config.pool_size, service.past_ratings(self.conn, session),
+            service.past_lengths(self.conn, session),
         )
 
     def schedule_embed(self, session: Session) -> discord.Embed:
@@ -591,17 +607,29 @@ class LanBot(discord.Client):
         if channel is None:
             return
         numbers = {s.id: i for i, s in enumerate(all_slots, start=1)}
+
+        def times(boxes: list[Slot]) -> list[tuple[int, int, int]]:
+            return [(b.id, b.starts_at, b.ends_at) for b in boxes]
+
+        lengths = service.past_lengths(self.conn, session)
         for action in actions:
             slot = service.get_slot(self.conn, action.slot.id)
+            if slot is None:
+                continue  # removed meanwhile
             number = numbers[slot.id]
             if action.kind == "resolve":
                 options = service.candidates(self.conn, session)
                 counts = service.slot_vote_counts(self.conn, slot)
-                winner = service.resolve_slot(self.conn, slot)
+                before = service.slots(self.conn, session)
+                winner = service.resolve_slot(
+                    self.conn, slot, now=now, default_minutes=self.default_slot_minutes(session)
+                )
+                old_end = slot.ends_at
                 slot = service.get_slot(self.conn, slot.id)
+                moved_by = slot.ends_at - old_end  # the box was fitted to the game's length
                 if slot.vote_message_id:
                     embed, view = render.slot_vote(
-                        number, slot, options, counts, service.past_ratings(self.conn, session), winner
+                        number, slot, options, counts, service.past_ratings(self.conn, session), winner, lengths
                     )
                     await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
                 card = None
@@ -610,13 +638,15 @@ class LanBot(discord.Client):
                     await self.images.fetch(winner.image_url)
                     card = render.now_playing(winner, self.image_ref(winner, attach))
                 await channel.send(
-                    render.announcement(number, slot, winner),
+                    render.announcement(number, slot, winner, moved_by),
                     **({"embed": card, "files": self.image_files(winner, attach)} if card else {}),
                 )
+                if times(before) != times(service.slots(self.conn, session)):
+                    return  # the schedule changed: plan the rest from the new times next round
             elif action.kind == "open_vote":
                 options = service.candidates(self.conn, session)
                 embed, view = render.slot_vote(
-                    number, slot, options, {}, service.past_ratings(self.conn, session)
+                    number, slot, options, {}, service.past_ratings(self.conn, session), past_lengths=lengths
                 )
                 kwargs = {"embed": embed} if view is None else {"embed": embed, "view": view}
                 message = await channel.send(**kwargs)

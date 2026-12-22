@@ -9,7 +9,7 @@ from __future__ import annotations
 import random
 import re
 import sqlite3
-from dataclasses import dataclass, fields
+from dataclasses import dataclass, fields, replace
 from enum import Enum
 from urllib.parse import urlsplit
 
@@ -89,10 +89,11 @@ class Game:
     modes: str | None = None
     image_url: str | None = None
     max_players: int | None = None
+    play_minutes: int | None = None
 
     @property
     def details(self) -> Details:
-        return Details(self.link, self.genres, self.modes, self.image_url, self.max_players)
+        return Details(self.link, self.genres, self.modes, self.image_url, self.max_players, self.play_minutes)
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Game:
@@ -108,6 +109,7 @@ class Game:
             modes=row["modes"],
             image_url=row["image_url"],
             max_players=row["max_players"],
+            play_minutes=row["play_minutes"],
         )
 
 
@@ -120,6 +122,7 @@ class Details:
     modes: str | None = None  # "LAN, Online, Co-op"
     image_url: str | None = None
     max_players: int | None = None
+    play_minutes: int | None = None  # how long the game is usually played
 
     def or_else(self, other: Details | None) -> Details:
         """Each value from here, or from `other` where this one has none."""
@@ -159,6 +162,8 @@ class Slot:
     resolved: bool
     vote_message_id: int | None
     rating_message_id: int | None
+    fitted_minutes: int | None = None
+    adjusted: bool = False
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -171,6 +176,8 @@ class Slot:
             resolved=bool(row["resolved"]),
             vote_message_id=row["vote_message_id"],
             rating_message_id=row["rating_message_id"],
+            fitted_minutes=row["fitted_minutes"],
+            adjusted=bool(row["adjusted"]),
         )
 
     @property
@@ -260,6 +267,9 @@ def clean_details(details: Details | None) -> Details:
     players = details.max_players
     if players is not None and not 1 <= players <= MAX_PLAYERS:
         raise UserError(f"Players must be between 1 and {MAX_PLAYERS}.")
+    minutes = details.play_minutes
+    if minutes is not None and not MIN_SLOT_MINUTES <= minutes <= MAX_PLAY_MINUTES:
+        raise UserError(f"A game's length must be between {MIN_SLOT_MINUTES} and {MAX_PLAY_MINUTES} minutes.")
 
     def info(text: str | None) -> str | None:
         text = " ".join((text or "").split())[:MAX_INFO_LENGTH]
@@ -271,6 +281,7 @@ def clean_details(details: Details | None) -> Details:
         modes=info(details.modes),
         image_url=clean_image_url(details.image_url),
         max_players=players,
+        play_minutes=minutes,
     )
 
 
@@ -408,6 +419,9 @@ def _insert_game(
     details: Details,
     in_pool: bool,
 ) -> Game:
+    # A length given now, else what earlier LANs took, else a length set at an earlier LAN.
+    learned = past_lengths(conn, session).get(normalize(name))
+    details = details.or_else(Details(play_minutes=learned.rounded if learned else None))
     details = details.or_else(earlier_details(conn, session, name))
     columns = ", ".join(DETAIL_COLUMNS)
     cur = conn.execute(
@@ -464,7 +478,7 @@ def suggest(
 
 # Raise this when the suggestion card's layout changes: on start, the bot then
 # redraws the cards of open LANs that were drawn with an older layout, once.
-CARD_VERSION = 3
+CARD_VERSION = 4
 
 
 def set_game_message(conn: sqlite3.Connection, game_id: int, message_id: int) -> None:
@@ -707,18 +721,21 @@ def edit_game(
     details: Details | None = None,
     remove_link: bool = False,
     remove_players: bool = False,
+    remove_length: bool = False,
 ) -> Game:
     """Rename a game or change its details. Values not given stay as they are."""
     require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
     game = _game_of_lan(conn, session, name)
     _require_game_editor(session, game, user_id, is_admin)
     details = clean_details(details)
-    if new_name is None and details == Details() and not remove_link and not remove_players:
-        raise UserError("Give something to change: a new name, a link, players, or what to remove.")
+    if new_name is None and details == Details() and not (remove_link or remove_players or remove_length):
+        raise UserError("Give something to change: a new name, a link, players, a length, or what to remove.")
     if details.link is not None and remove_link:
         raise UserError("Give a link or remove_link, not both.")
     if details.max_players is not None and remove_players:
         raise UserError("Give players or remove_players, not both.")
+    if details.play_minutes is not None and remove_length:
+        raise UserError("Give a length or remove_length, not both.")
     with transaction(conn):
         if new_name is not None:
             new_name = clean_name(new_name)
@@ -734,6 +751,8 @@ def edit_game(
             conn.execute("UPDATE games SET link = NULL WHERE id = ?", (game.id,))
         if remove_players:
             conn.execute("UPDATE games SET max_players = NULL WHERE id = ?", (game.id,))
+        if remove_length:
+            conn.execute("UPDATE games SET play_minutes = NULL WHERE id = ?", (game.id,))
     return get_game(conn, game.id)
 
 
@@ -790,6 +809,7 @@ def get_slot(conn: sqlite3.Connection, slot_id: int) -> Slot | None:
 
 
 MIN_SLOT_MINUTES = 5
+MAX_PLAY_MINUTES = 1440
 MAX_SLOTS = 100
 BEFORE_PLAYING = (Phase.SUGGEST, Phase.PLANNING)
 
@@ -940,16 +960,7 @@ def edit_slot(
     if playing and ends_at <= now:
         raise UserError("The new end must be in the future.")
 
-    delta = ends_at - slot.ends_at
-    later = [s for s in all_slots if s.starts_at > slot.starts_at] if shift_following else []
-    moved = {s.id: (s.starts_at + delta, s.ends_at + delta) for s in later}
-    for other in later:
-        new_start, _ = moved[other.id]
-        if other.resolved:
-            raise UserError("A later time box has already started; it can't be shifted.")
-        if playing and new_start <= now:
-            raise UserError("Shifting would move a later time box into the past.")
-
+    moved = _shift_later(all_slots, slot, ends_at - slot.ends_at, now if playing else None) if shift_following else {}
     proposed = [(slot.id, starts_at, ends_at)] + [(i, a, b) for i, (a, b) in moved.items()]
     untouched = [s for s in all_slots if s.id not in {p[0] for p in proposed}]
     for _, a, b in proposed:
@@ -959,7 +970,103 @@ def edit_slot(
             "UPDATE slots SET starts_at = ?, ends_at = ? WHERE id = ?",
             [(a, b, i) for i, a, b in proposed],
         )
+        if slot.resolved and ends_at != slot.ends_at:  # the game ran long or short: worth learning
+            conn.execute("UPDATE slots SET adjusted = 1 WHERE id = ?", (slot.id,))
     return slots(conn, session)
+
+
+def _shift_later(
+    all_slots: list[Slot], slot: Slot, delta: int, now: int | None
+) -> dict[int, tuple[int, int]]:
+    """New (start, end) of every time box after `slot`, moved by `delta` seconds.
+
+    Breaks between them keep their length. With `now` (during the LAN), none may
+    move into the past. Boxes that have started can't move.
+    """
+    later = [s for s in all_slots if s.starts_at > slot.starts_at]
+    moved = {s.id: (s.starts_at + delta, s.ends_at + delta) for s in later}
+    for other in later:
+        if delta and other.resolved:
+            raise UserError("A later time box has already started; it can't be shifted.")
+        if delta and now is not None and moved[other.id][0] <= now:
+            raise UserError("Shifting would move a later time box into the past.")
+    return moved
+
+
+def _move_end(
+    conn: sqlite3.Connection, session: Session, slot: Slot, new_end: int, now: int | None,
+    default_minutes: int | None,
+) -> None:
+    """Give a box a new end and move every later box by the difference (breaks keep their length).
+
+    With a LAN end, boxes moved past it are dropped, unless their vote is open, the last one is
+    cut at it, and time a shorter box frees gets new boxes of `default_minutes`. Raises UserError
+    (before changing anything) if a later box has started or would move into the past.
+    """
+    delta = new_end - slot.ends_at
+    all_slots = slots(conn, session)
+    moved = _shift_later(all_slots, slot, delta, now)
+    voting = {s.id for s in all_slots if s.vote_message_id is not None}
+    conn.execute("UPDATE slots SET ends_at = ? WHERE id = ?", (new_end, slot.id))
+    kept = {}
+    for slot_id, (a, b) in moved.items():
+        cut = min(b, session.lan_end) if session.lan_end else b
+        if slot_id in voting:
+            kept[slot_id] = (a, max(cut, a + MIN_SLOT_MINUTES * 60))
+        elif cut - a < MIN_SLOT_MINUTES * 60:  # moved past the LAN's end, or what's left is too short
+            conn.execute("DELETE FROM slots WHERE id = ?", (slot_id,))
+        else:
+            kept[slot_id] = (a, cut)
+    conn.executemany("UPDATE slots SET starts_at = ?, ends_at = ? WHERE id = ?", [(a, b, i) for i, (a, b) in kept.items()])
+    if delta < 0 and session.lan_end and default_minutes:
+        last_end = max([new_end] + [b for a, b in kept.values()])
+        room = MAX_SLOTS - (len(all_slots) - len(moved) + len(kept))
+        boxes = [
+            (a, b) for a, b in segment(last_end, min(session.lan_end, last_end - delta), default_minutes * 60)
+            if b - a >= MIN_SLOT_MINUTES * 60
+        ][: max(room, 0)]
+        conn.executemany(
+            "INSERT INTO slots (session_id, starts_at, ends_at) VALUES (?, ?, ?)",
+            [(session.id, a, b) for a, b in boxes],
+        )
+
+
+def _fit_slot(
+    conn: sqlite3.Connection, session: Session, slot: Slot, game: Game, now: int,
+    default_minutes: int | None,
+) -> None:
+    """Give a picked game's time box the game's length (see _move_end). Nothing happens for a
+    game without a length. Part of resolve_slot's transaction."""
+    if not game.play_minutes:
+        return
+    new_end = slot.starts_at + game.play_minutes * 60
+    if session.lan_end and slot.starts_at < session.lan_end:
+        new_end = min(new_end, session.lan_end)
+    if new_end - slot.starts_at < MIN_SLOT_MINUTES * 60:
+        return
+    try:
+        _move_end(conn, session, slot, new_end, now, default_minutes)
+    except UserError:  # e.g. catching up after a restart: leave the schedule as it is
+        return
+    conn.execute("UPDATE slots SET fitted_minutes = ? WHERE id = ?", (game.play_minutes, slot.id))
+
+
+def finish_current(
+    conn: sqlite3.Connection, session: Session, now: int, lead_seconds: int, default_minutes: int | None = None
+) -> Slot:
+    """End the running game early: its box ends in `lead_seconds`, so the rating and the
+    vote for the next game come right away, and every later box moves earlier."""
+    require_phase(session, Phase.PLAYING)
+    with transaction(conn):
+        running = next((s for s in slots(conn, session) if s.resolved and s.starts_at <= now < s.ends_at), None)
+        if running is None or running.game_id is None:
+            raise UserError("No game is running right now.")
+        new_end = now + lead_seconds
+        if new_end >= running.ends_at or running.rating_message_id is not None:
+            raise UserError("This game is ending soon anyway; the rating and the next vote are already due.")
+        _move_end(conn, session, running, new_end, now, default_minutes)
+        conn.execute("UPDATE slots SET adjusted = 1 WHERE id = ?", (running.id,))
+    return get_slot(conn, running.id)
 
 
 def remove_slot(conn: sqlite3.Connection, session: Session, number: int) -> Slot:
@@ -1061,9 +1168,14 @@ def slot_vote_counts(conn: sqlite3.Connection, slot: Slot) -> dict[int, int]:
 
 
 def resolve_slot(
-    conn: sqlite3.Connection, slot: Slot, rng: random.Random | None = None
+    conn: sqlite3.Connection, slot: Slot, rng: random.Random | None = None,
+    now: int | None = None, default_minutes: int | None = None,
 ) -> Game | None:
-    """Pick the slot's game: most live votes, then best pre-LAN score, then random."""
+    """Pick the slot's game: most live votes, then best pre-LAN score, then random.
+
+    The box then takes the game's length (see _fit_slot); `default_minutes` is the
+    length of boxes added to fill time a shorter game frees.
+    """
     rng = rng or random.Random()
     with transaction(conn):
         slot = get_slot(conn, slot.id)
@@ -1085,6 +1197,8 @@ def resolve_slot(
             "UPDATE slots SET resolved = 1, game_id = ? WHERE id = ?",
             (winner.id if winner else None, slot.id),
         )
+        if winner is not None:
+            _fit_slot(conn, session, slot, winner, slot.starts_at if now is None else now, default_minutes)
     return winner
 
 
@@ -1170,6 +1284,97 @@ def past_ratings(conn: sqlite3.Connection, session: Session) -> dict[str, tuple[
         (session.guild_id, session.id),
     ).fetchall()
     return {r["norm_name"]: (r["avg"], r["n"]) for r in rows}
+
+
+@dataclass(frozen=True)
+class PastLength:
+    """How long a game took at earlier LANs on this server, and what players said about it."""
+
+    minutes: float | None  # average play time; None if no box counted
+    lans: int
+    short: int = 0
+    right: int = 0
+    long: int = 0
+
+    @property
+    def rounded(self) -> int | None:
+        """The average in steps of 5 minutes, as a starting length."""
+        if self.minutes is None:
+            return None
+        return min(MAX_PLAY_MINUTES, max(MIN_SLOT_MINUTES, round(self.minutes / 5) * 5))
+
+
+def past_lengths(conn: sqlite3.Connection, session: Session) -> dict[str, PastLength]:
+    """{norm_name: PastLength} over earlier LANs on this server.
+
+    A box counts with the time it really took, if that says something about the game: it was
+    fitted to the game's length, or changed while the game ran (`/slot edit`, `/slot next`).
+    Boxes cut short by the LAN's end, or by ending the LAN early, don't count.
+    """
+    rows = conn.execute(
+        "SELECT g.norm_name, AVG(sl.ends_at - sl.starts_at) / 60.0 AS minutes, COUNT(DISTINCT s.id) AS lans"
+        " FROM slots sl"
+        " JOIN games g ON g.id = sl.game_id"
+        " JOIN sessions s ON s.id = sl.session_id"
+        " WHERE s.guild_id = ? AND s.id != ? AND sl.resolved = 1"
+        "   AND (sl.fitted_minutes IS NOT NULL OR sl.adjusted = 1)"
+        "   AND (s.ended_at IS NULL OR sl.ends_at <= s.ended_at)"
+        "   AND NOT (s.lan_end IS NOT NULL AND sl.ends_at >= s.lan_end"
+        "            AND (sl.fitted_minutes IS NULL OR sl.ends_at - sl.starts_at < sl.fitted_minutes * 60))"
+        " GROUP BY g.norm_name",
+        (session.guild_id, session.id),
+    ).fetchall()
+    found = {r["norm_name"]: PastLength(r["minutes"], r["lans"]) for r in rows}
+    verdicts = conn.execute(
+        "SELECT g.norm_name, l.verdict, COUNT(*) AS n"
+        " FROM slot_lengths l"
+        " JOIN slots sl ON sl.id = l.slot_id"
+        " JOIN games g ON g.id = sl.game_id"
+        " JOIN sessions s ON s.id = sl.session_id"
+        " WHERE s.guild_id = ? AND s.id != ?"
+        " GROUP BY g.norm_name, l.verdict",
+        (session.guild_id, session.id),
+    ).fetchall()
+    for r in verdicts:
+        current = found.get(r["norm_name"], PastLength(None, 0))
+        found[r["norm_name"]] = replace(current, **{r["verdict"]: r["n"]})
+    return found
+
+
+LENGTH_VERDICTS = {"short": "too short", "right": "just right", "long": "too long"}
+
+
+def vote_length(
+    conn: sqlite3.Connection, slot_id: int, user_id: int, verdict: str, now: int, feedback_seconds: int
+) -> str:
+    """Say whether a played game's box was too short, right or too long. Clicking it again removes it."""
+    if verdict not in LENGTH_VERDICTS:
+        raise UserError("That's not a choice here.")
+    with transaction(conn):
+        slot = get_slot(conn, slot_id)
+        if slot is None or slot.game_id is None:
+            raise UserError("There is nothing to rate here.")
+        _require_feedback_open(get_session(conn, slot.session_id), now, feedback_seconds)
+        row = conn.execute(
+            "SELECT verdict FROM slot_lengths WHERE slot_id = ? AND user_id = ?", (slot.id, user_id)
+        ).fetchone()
+        if row and row["verdict"] == verdict:
+            conn.execute("DELETE FROM slot_lengths WHERE slot_id = ? AND user_id = ?", (slot.id, user_id))
+            return "Removed your say on the length."
+        conn.execute(
+            "INSERT INTO slot_lengths (slot_id, user_id, verdict) VALUES (?, ?, ?)"
+            " ON CONFLICT (slot_id, user_id) DO UPDATE SET verdict = excluded.verdict",
+            (slot.id, user_id, verdict),
+        )
+    return f"Noted: the time was {LENGTH_VERDICTS[verdict]}."
+
+
+def length_votes(conn: sqlite3.Connection, slot: Slot) -> dict[str, int]:
+    return dict(
+        conn.execute(
+            "SELECT verdict, COUNT(*) FROM slot_lengths WHERE slot_id = ? GROUP BY verdict", (slot.id,)
+        ).fetchall()
+    )
 
 
 def name_suggestions(
