@@ -488,11 +488,13 @@ def test_card_names_voters_but_not_vetoes(conn, session):
         service.cast_vote(conn, service.get_game(conn, quake.id), user, kind, veto_limit=2)
     voters = service.voters(conn, quake.id)
     assert voters == {"up": [BOB, ALICE], "down": [303]}
-    embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters=voters)
+    names = {BOB: "Bob", ALICE: "Alice"}
+    embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters=voters, names=names)
+    assert embed.description.startswith("Suggested by Alice")
     fields = [(f.name, f.value) for f in embed.fields]
     assert fields == [
-        ("👍 Want (2)", f"<@{BOB}>\n<@{ALICE}>"),
-        ("👎 Meh (1)", "<@303>"),
+        ("👍 Want (2)", "Bob\nAlice"),
+        ("👎 Meh (1)", "<@303>"),  # no saved name: a mention
         ("⛔ Veto (1)", "anonymous"),  # vetoes stay anonymous
     ]
     assert all(f.inline for f in embed.fields)
@@ -505,7 +507,7 @@ def test_many_voters_get_one_line_per_vote(conn, session):
     voters = service.voters(conn, quake.id)
     embed, _ = render.suggestion(quake, service.tally(conn, quake.id), False, True, voters=voters)
     assert embed.fields == []
-    assert "👍 **11** · <@1000> <@1001>" in embed.description
+    assert "👍 **11** · <@1000>, <@1001>" in embed.description
     assert "👎 **0**" in embed.description and "⛔ **0**" in embed.description
 
 
@@ -516,4 +518,14 @@ def test_card_without_votes_shows_empty_columns(conn, session):
 
 
 def test_long_voter_lists_are_shortened():
-    assert render.people(list(range(1, 26))).endswith("<@20> +5 more")
+    assert render.people(list(range(1, 26)), {}).endswith("<@20> +5 more")
+
+
+def test_names_are_plain_text_not_markdown():
+    assert render.who(1, {1: "**Bo**_b"}) == "\\*\\*Bo\\*\\*\\_b"
+    assert render.people([1, 2], {1: "Ann Lee"}) == "Ann Lee, <@2>"
+
+
+def test_names_cannot_pose_as_mentions():
+    assert render.who(1, {1: "<@2>"}) == "\\<@2>"
+    assert render.who(1, {1: "<t:0:R>"}) == "\\<t:0:R>"

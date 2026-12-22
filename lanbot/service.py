@@ -464,7 +464,7 @@ def suggest(
 
 # Raise this when the suggestion card's layout changes: on start, the bot then
 # redraws the cards of open LANs that were drawn with an older layout, once.
-CARD_VERSION = 2
+CARD_VERSION = 3
 
 
 def set_game_message(conn: sqlite3.Connection, game_id: int, message_id: int) -> None:
@@ -504,6 +504,53 @@ def voters(conn: sqlite3.Connection, game_id: int) -> dict[str, list[int]]:
     ):
         result[row["kind"]].append(row["user_id"])
     return result
+
+
+MAX_PLAYER_NAME_LENGTH = 32  # Discord's own limit for display names
+
+
+def remember_name(conn: sqlite3.Connection, guild_id: int, user_id: int, name: str) -> None:
+    """Save a player's display name on a server, to show it on cards."""
+    name = " ".join(name.split())[:MAX_PLAYER_NAME_LENGTH]
+    if not name:
+        return
+    conn.execute(
+        "INSERT INTO player_names (guild_id, user_id, name) VALUES (?, ?, ?)"
+        " ON CONFLICT (guild_id, user_id) DO UPDATE SET name = excluded.name"
+        " WHERE name != excluded.name",
+        (guild_id, user_id, name),
+    )
+
+
+def names(conn: sqlite3.Connection, guild_id: int) -> dict[int, str]:
+    """The saved display names of a server's players: {user id: name}."""
+    return {
+        r["user_id"]: r["name"]
+        for r in conn.execute("SELECT user_id, name FROM player_names WHERE guild_id = ?", (guild_id,))
+    }
+
+
+def recent_sessions(conn: sqlite3.Connection, ended_since: int) -> list[Session]:
+    """LANs still open, or ended at or after `ended_since`, on every server."""
+    rows = conn.execute(
+        "SELECT * FROM sessions WHERE phase != 'ended' OR ended_at >= ? ORDER BY id", (ended_since,)
+    )
+    return [Session.from_row(r) for r in rows]
+
+
+def unnamed_players(conn: sqlite3.Connection, session: Session) -> list[int]:
+    """Players a LAN shows by name (suggesters, voters, raters) whose name isn't saved yet."""
+    rows = conn.execute(
+        "SELECT suggested_by AS user_id FROM games WHERE session_id = :s"
+        " UNION SELECT v.user_id FROM votes v JOIN games g ON g.id = v.game_id"
+        "   WHERE g.session_id = :s AND v.kind != 'veto'"
+        " UNION SELECT r.user_id FROM ratings r JOIN slots sl ON sl.id = r.slot_id WHERE sl.session_id = :s"
+        " UNION SELECT user_id FROM lan_feedback WHERE session_id = :s"
+        " EXCEPT SELECT user_id FROM player_names WHERE guild_id = :g"
+        " ORDER BY user_id",
+        {"s": session.id, "g": session.guild_id},
+    )
+    return [r["user_id"] for r in rows]
 
 
 def vetoes_used(conn: sqlite3.Connection, session: Session, user_id: int) -> int:

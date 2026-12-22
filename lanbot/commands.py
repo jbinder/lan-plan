@@ -238,7 +238,9 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             raise UserError("No LAN has ended yet; feedback opens when one ends.")
         session = ended[0]
         await interaction.response.send_message(
-            embed=render.feedback_report(session, service.feedback(conn, session), session.ratings_public),
+            embed=render.feedback_report(
+                session, service.feedback(conn, session), session.ratings_public, bot.names(session)
+            ),
             ephemeral=True,
         )
 

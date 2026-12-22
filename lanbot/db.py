@@ -86,6 +86,15 @@ CREATE TABLE IF NOT EXISTS lan_feedback (
     comment    TEXT,
     PRIMARY KEY (session_id, user_id)
 );
+
+-- Players' display names per server, saved when they use the bot. Cards show these
+-- as plain text: Discord's mobile app shows mentions of members it hasn't loaded as IDs.
+CREATE TABLE IF NOT EXISTS player_names (
+    guild_id INTEGER NOT NULL,
+    user_id  INTEGER NOT NULL,
+    name     TEXT    NOT NULL,
+    PRIMARY KEY (guild_id, user_id)
+);
 """
 
 

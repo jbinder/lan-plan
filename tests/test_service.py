@@ -832,3 +832,31 @@ def test_cards_of_ended_lans_are_left_alone(conn, session):
     conn.execute("UPDATE games SET card_version = 0")
     service.end_session(conn, session, NOW)
     assert service.outdated_cards(conn) == []
+
+
+def test_names_are_saved_per_server_and_updated(conn, session):
+    service.remember_name(conn, session.guild_id, ALICE, "  Alice \n Cooper ")
+    service.remember_name(conn, 999, ALICE, "Other server")
+    assert service.names(conn, session.guild_id) == {ALICE: "Alice Cooper"}
+    service.remember_name(conn, session.guild_id, ALICE, "Ali")
+    service.remember_name(conn, session.guild_id, BOB, "   ")  # nothing to show: not saved
+    assert service.names(conn, session.guild_id) == {ALICE: "Ali"}
+    service.remember_name(conn, session.guild_id, BOB, "x" * 50)
+    assert service.names(conn, session.guild_id)[BOB] == "x" * service.MAX_PLAYER_NAME_LENGTH
+
+
+def test_unnamed_players_lists_who_a_lan_shows_without_a_saved_name(conn, session):
+    quake = service.suggest(conn, session, ALICE, "Quake")
+    service.cast_vote(conn, quake, BOB, "up", veto_limit=2)
+    service.cast_vote(conn, quake, 303, "veto", veto_limit=2)  # vetoes are never shown
+    assert service.unnamed_players(conn, session) == sorted([ALICE, BOB])
+    service.remember_name(conn, session.guild_id, BOB, "Bob")
+    service.remember_name(conn, 999, ALICE, "Alice elsewhere")
+    assert service.unnamed_players(conn, session) == [ALICE]
+
+
+def test_recent_sessions_keeps_open_and_lately_ended_lans(conn, session):
+    old = service.create_session(conn, 2, 20, "Old LAN", False, 0)
+    service.end_session(conn, old, 100)
+    assert [s.id for s in service.recent_sessions(conn, 50)] == [session.id, old.id]
+    assert [s.id for s in service.recent_sessions(conn, 200)] == [session.id]

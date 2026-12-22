@@ -23,6 +23,8 @@ from .service import (
 
 # Average ratings from earlier LANs: {normalized name: (average, count)}.
 PastRatings = dict[str, tuple[float, int]]
+# Players' saved display names: {user id: name}.
+Names = dict[int, str]
 
 BLURPLE = discord.Colour.blurple()
 GREEN = discord.Colour.green()
@@ -139,9 +141,20 @@ def message_link(session: Session, message_id: int) -> str:
 MAX_NAMES = 20
 
 
-def people(user_ids: list[int]) -> str:
-    """Players as mentions (shown as names, never pinging), shortened for long lists."""
-    shown = " ".join(f"<@{u}>" for u in user_ids[:MAX_NAMES])
+def who(user_id: int, names: Names) -> str:
+    """A player's saved name as plain text, else a mention (never pinging).
+
+    Discord's mobile app shows mentions of members it hasn't loaded as raw IDs,
+    so a saved name is used wherever there is one.
+    """
+    name = names.get(user_id)
+    # Escaping "<" keeps a nickname like "<@id>" from showing as someone else's mention.
+    return esc(name).replace("<", "\\<") if name else f"<@{user_id}>"
+
+
+def people(user_ids: list[int], names: Names) -> str:
+    """Players by name, shortened for long lists."""
+    shown = ", ".join(who(u, names) for u in user_ids[:MAX_NAMES])
     more = len(user_ids) - MAX_NAMES
     return shown + (f" +{more} more" if more > 0 else "")
 
@@ -151,22 +164,22 @@ def people(user_ids: list[int]) -> str:
 COLUMN_VOTERS = 10
 
 
-def vote_columns(tally: Tally, voters: dict[str, list[int]]) -> list[tuple[str, str]]:
-    def names(kind: str) -> str:
-        return "\n".join(f"<@{u}>" for u in voters.get(kind, [])) or "-"
+def vote_columns(tally: Tally, voters: dict[str, list[int]], names: Names) -> list[tuple[str, str]]:
+    def column(kind: str) -> str:
+        return "\n".join(who(u, names) for u in voters.get(kind, [])) or "-"
 
     return [
-        (f"👍 Want ({tally.up})", names("up")),
-        (f"👎 Meh ({tally.down})", names("down")),
+        (f"👍 Want ({tally.up})", column("up")),
+        (f"👎 Meh ({tally.down})", column("down")),
         (f"⛔ Veto ({tally.veto})", "anonymous" if tally.veto else "-"),
     ]
 
 
-def vote_lines(tally: Tally, voters: dict[str, list[int]]) -> list[str]:
+def vote_lines(tally: Tally, voters: dict[str, list[int]], names: Names) -> list[str]:
     lines = []
     for kind, mark, count in (("up", "👍", tally.up), ("down", "👎", tally.down)):
         named = voters.get(kind)
-        lines.append(f"{mark} **{count}**" + (f" · {people(named)}" if named else ""))
+        lines.append(f"{mark} **{count}**" + (f" · {people(named, names)}" if named else ""))
     lines.append(f"⛔ **{tally.veto}**")
     return lines
 
@@ -179,8 +192,10 @@ def suggestion(
     history: list[tuple[str, float, int]] = (),
     image: str | None = None,
     voters: dict[str, list[int]] | None = None,
+    names: Names | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
-    lines = [f"Suggested by <@{game.suggested_by}>"]
+    names = names or {}
+    lines = [f"Suggested by {who(game.suggested_by, names)}"]
     if game.link:
         lines.append(get_it(game))
     if details_line(game):
@@ -188,7 +203,7 @@ def suggestion(
     voters = voters or {}
     columns = sum(len(v) for v in voters.values()) <= COLUMN_VOTERS
     if not columns:
-        lines += [""] + vote_lines(tally, voters)
+        lines += [""] + vote_lines(tally, voters, names)
     if vetoed:
         lines += ["", "⛔ **Vetoed:** out of the running."]
     if history:
@@ -201,7 +216,7 @@ def suggestion(
         colour=RED if vetoed else BLURPLE,
     )
     if columns:
-        for name, value in vote_columns(tally, voters):
+        for name, value in vote_columns(tally, voters, names):
             embed.add_field(name=name, value=value, inline=True)
     if image:
         embed.set_image(url=image)
@@ -321,6 +336,7 @@ def rating(
     summary: RatingSummary,
     public: bool,
     slot: Slot,
+    names: Names | None = None,
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [
         f"Time box **#{number}** ends {ts(slot.ends_at, 'R')}. How was it?",
@@ -329,7 +345,7 @@ def rating(
         f"player{'s' if summary.count != 1 else ''}",
     ]
     if public and summary.by_user:
-        lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in summary.by_user]
+        lines += [""] + [f"{who(user, names or {})} {'⭐' * s}" for user, s in summary.by_user]
     lines += ["", "You can change your rating until the feedback round after the LAN closes."]
     embed = discord.Embed(title=f"⭐ Rate {game.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
@@ -424,7 +440,7 @@ def outline(session: Session, vote_lead_minutes: int) -> discord.Embed:
 
 
 def feedback_prompt(
-    session: Session, fb: Feedback, closes_at: int, public: bool
+    session: Session, fb: Feedback, closes_at: int, public: bool, names: Names | None = None
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [
         "How was the LAN? Rate it and tell us what to keep or change.",
@@ -434,7 +450,7 @@ def feedback_prompt(
         f" · {len(fb.comments)} written",
     ]
     if public and fb.by_user:
-        lines += [""] + [f"<@{user}> {'⭐' * s}" for user, s in fb.by_user]
+        lines += [""] + [f"{who(user, names or {})} {'⭐' * s}" for user, s in fb.by_user]
     lines += ["", f"Feedback closes {ts(closes_at, 'R')}."]
     embed = discord.Embed(title=f"💬 Feedback for {session.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
@@ -444,12 +460,12 @@ def feedback_prompt(
     return embed, view
 
 
-def feedback_report(session: Session, fb: Feedback, public: bool) -> discord.Embed:
+def feedback_report(session: Session, fb: Feedback, public: bool, names: Names | None = None) -> discord.Embed:
     """For admins: the LAN rating and the written feedback."""
     lines = [f"{stars(fb.average)} from {fb.count} player{'s' if fb.count != 1 else ''}", ""]
     if not fb.comments:
         lines.append("No written feedback yet.")
     for user, comment in fb.comments:
         quoted = "\n".join("> " + line for line in comment.splitlines())
-        lines += [f"<@{user}>:" if public else "Anonymous:", quoted, ""]
+        lines += [f"{who(user, names or {})}:" if public else "Anonymous:", quoted, ""]
     return discord.Embed(title=f"💬 Feedback for {session.name}", description=clip(lines), colour=GREEN)

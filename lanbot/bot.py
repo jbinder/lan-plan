@@ -43,6 +43,7 @@ class LanBot(discord.Client):
         self._tick_lock = asyncio.Lock()
         self._unreachable_until: dict[int, float] = {}  # session id -> time
         self.tree.on_error = self.on_app_command_error
+        self.tree.interaction_check = self.remember_name
 
     async def setup_hook(self) -> None:
         from .commands import register  # avoids an import cycle
@@ -74,6 +75,10 @@ class LanBot(discord.Client):
         self._started = True
         if not self.config.guild_id:
             await self.remove_guild_commands()
+        try:
+            await self.fill_in_names()
+        except Exception:
+            log.exception("Couldn't look up player names")
         await self.update_old_cards()
 
     async def on_guild_remove(self, guild: discord.Guild) -> None:
@@ -99,6 +104,46 @@ class LanBot(discord.Client):
                     log.info("Removed the server-only commands of %s", guild.name)
             except discord.HTTPException as exc:
                 log.warning("Couldn't check the commands of %s: %s", guild.name, exc)
+
+    # --- player names -----------------------------------------------------
+    # Cards name players as plain text, since Discord's mobile app shows mentions
+    # of members it hasn't loaded as raw IDs.
+
+    async def remember_name(self, interaction: discord.Interaction) -> bool:
+        """Save the name of whoever uses a command or button. Never blocks the interaction."""
+        if interaction.guild_id and interaction.user:
+            try:
+                service.remember_name(
+                    self.conn, interaction.guild_id, interaction.user.id, interaction.user.display_name
+                )
+            except Exception:
+                log.exception("Couldn't save a player's name")
+        return True
+
+    def names(self, session: Session) -> render.Names:
+        return service.names(self.conn, session.guild_id)
+
+    async def fill_in_names(self) -> None:
+        """Look up the names of players in recent LANs who haven't used the bot since names were saved."""
+        found = 0
+        for session in service.recent_sessions(self.conn, int(time.time()) - self.feedback_seconds):
+            guild = self.get_guild(session.guild_id)
+            if guild is None:
+                continue
+            for user_id in service.unnamed_players(self.conn, session):
+                member = guild.get_member(user_id)
+                if member is None:
+                    try:
+                        member = await guild.fetch_member(user_id)
+                    except discord.NotFound:
+                        continue  # left the server: stays a mention
+                    except discord.HTTPException as exc:
+                        log.warning("Couldn't look up players of %s: %s", guild.name, exc)
+                        break
+                service.remember_name(self.conn, guild.id, user_id, member.display_name)
+                found += 1
+        if found:
+            log.info("Looked up %d player name(s)", found)
 
     # --- errors -----------------------------------------------------------
 
@@ -126,6 +171,7 @@ class LanBot(discord.Client):
         return session
 
     async def _button(self, interaction: discord.Interaction, handler) -> None:  # noqa: ANN001
+        await self.remember_name(interaction)
         try:
             await handler()
         except UserError as exc:
@@ -248,6 +294,7 @@ class LanBot(discord.Client):
             history=history,
             image=self.image_ref(game, attach),
             voters=service.voters(self.conn, game.id),
+            names=self.names(session),
         )
 
     # --- game images ------------------------------------------------------
@@ -292,6 +339,7 @@ class LanBot(discord.Client):
             service.rating_summary(self.conn, slot),
             session.ratings_public,
             slot,
+            self.names(session),
         )
 
     def render_feedback(self, session: Session):  # noqa: ANN201
@@ -300,6 +348,7 @@ class LanBot(discord.Client):
             service.feedback(self.conn, session),
             service.feedback_closes_at(session, self.feedback_seconds),
             session.ratings_public,
+            self.names(session),
         )
 
     def default_slot_minutes(self, session: Session) -> int:

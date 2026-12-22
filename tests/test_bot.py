@@ -1,6 +1,7 @@
 import asyncio
 from types import SimpleNamespace
 
+import discord
 import pytest
 
 from lanbot import db, service
@@ -90,3 +91,79 @@ def test_old_cards_are_redrawn_once(bot, monkeypatch):
     asyncio.run(bot.update_old_cards())
     asyncio.run(bot.update_old_cards())
     assert edited == [11]
+
+
+def test_names_of_buttons_and_commands_users_are_saved(bot):
+    user = SimpleNamespace(id=7, display_name="Nick")
+    assert asyncio.run(bot.remember_name(SimpleNamespace(guild_id=1, user=user))) is True
+    assert asyncio.run(bot.remember_name(SimpleNamespace(guild_id=None, user=user))) is True  # DM: skipped
+    assert service.names(bot.conn, 1) == {7: "Nick"}
+
+
+def test_cards_show_saved_names(bot):
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW)
+    game = service.suggest(bot.conn, session, 7, "Quake")
+    service.remember_name(bot.conn, 1, 7, "Nick")
+    embed, _ = bot.render_suggestion(session, game)
+    assert embed.description.startswith("Suggested by Nick")
+
+
+def test_commands_save_names_too(bot):
+    assert bot.tree.interaction_check == bot.remember_name
+
+
+def test_saving_a_name_never_blocks_the_interaction(bot, monkeypatch):
+    def broken(*args):
+        raise RuntimeError("database locked")
+
+    monkeypatch.setattr(service, "remember_name", broken)
+    user = SimpleNamespace(id=7, display_name="Nick")
+    assert asyncio.run(bot.remember_name(SimpleNamespace(guild_id=1, user=user))) is True
+
+
+class FakeGuild:
+    """Players 7 and 8 are on the server (8 only by lookup); 9 left it."""
+
+    id = 1
+    name = "Test server"
+
+    def __init__(self, error=None):
+        self.error = error
+        self.fetched = []
+
+    def get_member(self, user_id):
+        return SimpleNamespace(display_name="Seven") if user_id == 7 else None
+
+    async def fetch_member(self, user_id):
+        self.fetched.append(user_id)
+        if self.error:
+            raise self.error
+        if user_id == 9:
+            raise discord.NotFound(SimpleNamespace(status=404, reason="Not Found"), "Unknown Member")
+        return SimpleNamespace(display_name="Eight")
+
+
+def lan_with_players(bot):
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW)
+    game = service.suggest(bot.conn, session, 7, "Quake")
+    for user in (8, 9):
+        service.cast_vote(bot.conn, game, user, "up", veto_limit=2)
+    return session
+
+
+def test_missing_names_are_looked_up_on_start(bot, monkeypatch):
+    lan_with_players(bot)
+    guild = FakeGuild()
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+    asyncio.run(bot.fill_in_names())
+    assert service.names(bot.conn, 1) == {7: "Seven", 8: "Eight"}  # 9 left: stays a mention
+    assert guild.fetched == [8, 9]
+
+
+def test_name_lookup_stops_when_discord_refuses(bot, monkeypatch):
+    lan_with_players(bot)
+    guild = FakeGuild(error=discord.HTTPException(SimpleNamespace(status=429, reason="Too Many"), "slow down"))
+    monkeypatch.setattr(bot, "get_guild", lambda guild_id: guild)
+    asyncio.run(bot.fill_in_names())
+    assert service.names(bot.conn, 1) == {7: "Seven"}
+    assert guild.fetched == [8]
