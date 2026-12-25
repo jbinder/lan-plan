@@ -25,6 +25,8 @@ TICK_SECONDS = 20
 # After a LAN's channel can't be reached, leave that LAN alone for a while, so a
 # deleted channel or missing permission doesn't cause a failed request every tick.
 UNREACHABLE_PAUSE_SECONDS = 600
+# Pictures for phase changes, drawn by assets/build_banners.py.
+BANNERS = Path(__file__).parent / "banners"
 
 
 class LanBot(discord.Client):
@@ -335,6 +337,30 @@ class LanBot(discord.Client):
             return {}
         return {"attachments": files}
 
+    # --- banners ----------------------------------------------------------
+    # Always sent as attachments; without the Attach Files permission a message
+    # goes out without its banner.
+
+    def with_banner(self, name: str, attach: bool, *embeds: discord.Embed) -> dict:
+        """Message parts: the embeds, below the banner if it can be attached."""
+        if not attach:
+            return {"embeds": list(embeds), "files": []}
+        file = discord.File(BANNERS / f"{name}.png")
+        return {"embeds": [render.banner(file.uri), *embeds], "files": [file]}
+
+    def start_message(self, game: service.Game | None, attach: bool, first: bool) -> dict:
+        """Message parts for a time box that starts: the game's picture, below a welcome if it's the LAN's first."""
+        card = render.now_playing(game, self.image_ref(game, attach)) if game else None
+        files = self.image_files(game, attach) if game else []
+        embeds = [card] if card else []
+        if first:
+            parts = self.with_banner("welcome", attach, *embeds)
+        elif game and not game.image_url:
+            parts = self.with_banner("game", attach, *embeds)
+        else:
+            parts = {"embeds": embeds, "files": []}
+        return {"embeds": parts["embeds"], "files": parts["files"] + files}
+
     def render_open_vote(self, session: Session, slot: Slot):  # noqa: ANN201
         return render.slot_vote(
             self.slot_number(session, slot),
@@ -391,7 +417,7 @@ class LanBot(discord.Client):
 
     # --- phase changes (by command or by the outline) ---------------------
 
-    def enter_planning(self, session: Session) -> dict:
+    def enter_planning(self, session: Session, attach: bool) -> dict:
         session = service.close_suggestions(
             self.conn, session, self.config.veto_threshold, self.config.pool_size
         )
@@ -405,28 +431,30 @@ class LanBot(discord.Client):
                 "suggested or not, remove games with `/pool remove`, and adjust the time boxes "
                 "with `/slot edit`."
             ),
-            "embed": self.pool_embed(session),
+            **self.with_banner("planning", attach, self.pool_embed(session)),
         }
 
-    def enter_playing(self, session: Session) -> dict:
+    def enter_playing(self, session: Session, attach: bool) -> dict:
         session = service.start_playing(self.conn, session)
+        # If the first time box starts right away, its welcome banner follows at once.
+        waiting = service.slots(self.conn, session)[0].starts_at > time.time()
         return {
             "content": (
                 f"🚀 **{session.name}** is starting! Near the end of each time box I'll ask you "
                 "to rate the current game, then open the vote for the next one. "
                 "No game is played twice."
             ),
-            "embed": self.schedule_embed(session),
+            **self.with_banner("ready", attach and waiting, self.schedule_embed(session)),
         }
 
-    def enter_ended(self, session: Session) -> tuple[Session, dict]:
+    def enter_ended(self, session: Session, attach: bool) -> tuple[Session, dict]:
         """End the LAN. Returns the summary to post; post_feedback follows it."""
         session = service.end_session(self.conn, session, int(time.time()))
         return session, {
             "content": f"🏁 **{session.name}** is over. Thanks for playing!",
-            "embed": render.ratings(
+            **self.with_banner("ended", attach, render.ratings(
                 session, service.played(self.conn, session), f"Ratings for {session.name}"
-            ),
+            )),
         }
 
     async def post_feedback(self, session: Session) -> None:
@@ -568,13 +596,14 @@ class LanBot(discord.Client):
         channel = await self.channel_for(session)
         if channel is None:
             return session
+        attach = await self.can_attach(session)
         try:
             if change == "plan":
-                await channel.send(**self.enter_planning(session))
+                await channel.send(**self.enter_planning(session, attach))
             elif change == "start":
-                await self.start_on_time(session, channel)
+                await self.start_on_time(session, channel, attach)
             elif change == "end":
-                session, summary = self.enter_ended(session)
+                session, summary = self.enter_ended(session, attach)
                 try:
                     await channel.send(**summary)
                 finally:
@@ -583,9 +612,9 @@ class LanBot(discord.Client):
             pass  # an admin was quicker; nothing left to announce
         return service.get_session(self.conn, session.id)
 
-    async def start_on_time(self, session: Session, channel: discord.abc.Messageable) -> None:
+    async def start_on_time(self, session: Session, channel: discord.abc.Messageable, attach: bool) -> None:
         try:
-            message = self.enter_playing(session)
+            message = self.enter_playing(session, attach)
         except PhaseChanged:
             raise
         except UserError as exc:
@@ -632,15 +661,14 @@ class LanBot(discord.Client):
                         number, slot, options, counts, service.past_ratings(self.conn, session), winner, lengths
                     )
                     await self.edit_message(session, slot.vote_message_id, embed=embed, view=view)
-                card = None
+                first = not any(s.resolved for s in before)
+                attach = await self.can_attach(session)
                 if winner is not None:
-                    attach = await self.can_attach(session)
                     await self.images.fetch(winner.image_url)
-                    card = render.now_playing(winner, self.image_ref(winner, attach))
-                await channel.send(
-                    render.announcement(number, slot, winner, moved_by),
-                    **({"embed": card, "files": self.image_files(winner, attach)} if card else {}),
-                )
+                text = render.announcement(number, slot, winner, moved_by)
+                if first:
+                    text = f"🎉 Welcome to **{session.name}**!\n{text}"
+                await channel.send(text, **self.start_message(winner, attach, first))
                 if times(before) != times(service.slots(self.conn, session)):
                     return  # the schedule changed: plan the rest from the new times next round
             elif action.kind == "open_vote":

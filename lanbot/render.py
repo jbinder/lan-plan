@@ -357,6 +357,11 @@ def slot_vote(
     return embed, view
 
 
+def banner(image: str) -> discord.Embed:
+    """Just a picture, shown above the message's other embeds."""
+    return discord.Embed(colour=BLURPLE).set_image(url=image)
+
+
 def now_playing(game: Game, image: str | None) -> discord.Embed | None:
     """A small card for the game that starts: its details and image, if known."""
     if not (image or details_line(game) or game.link):

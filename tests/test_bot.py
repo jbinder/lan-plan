@@ -1,11 +1,12 @@
 import asyncio
+from dataclasses import replace
 from types import SimpleNamespace
 
 import discord
 import pytest
 
 from lanbot import db, service
-from lanbot.bot import LanBot
+from lanbot.bot import BANNERS, LanBot
 from lanbot.config import Config
 from lanbot.service import UserError
 
@@ -198,3 +199,80 @@ def test_scheduler_announces_a_fitted_box_and_plans_the_rest_next_round(bot, mon
     assert len(sent) == 1 and "later time boxes move by +30 min" in sent[0]
     starts = [(s.starts_at - NOW) // 60 for s in service.slots(bot.conn, session)]
     assert starts == [0, 90, 150, 210]
+
+
+def picture_names(message):
+    """The attached pictures a message's embeds show, in order; checks that each one is attached."""
+    shown = [e.image.url.removeprefix("attachment://") for e in message["embeds"] if e.image.url]
+    assert sorted(shown) == sorted(f.filename for f in message["files"])
+    return shown
+
+
+def lan_in_planning(bot, starts_at):
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW - 7 * 86400)
+    for name in ("Quake", "Civ"):
+        service.suggest(bot.conn, session, 7, name)
+    service.set_schedule(bot.conn, session, starts_at, starts_at + 2 * 3600, 60)
+    return session
+
+
+def test_each_phase_change_has_its_banner(bot, monkeypatch):
+    monkeypatch.setattr("lanbot.bot.time.time", lambda: NOW)
+    session = lan_in_planning(bot, NOW + 1800)
+    planning = bot.enter_planning(session, attach=True)
+    playing = bot.enter_playing(service.get_session(bot.conn, session.id), attach=True)
+    _, ended = bot.enter_ended(service.get_session(bot.conn, session.id), attach=True)
+    assert [picture_names(m) for m in (planning, playing, ended)] == [["planning.png"], ["ready.png"], ["ended.png"]]
+    assert [len(m["embeds"]) for m in (planning, playing, ended)] == [2, 2, 2]  # the details follow the banner
+
+
+def test_no_get_ready_banner_when_the_first_box_starts_right_away(bot, monkeypatch):
+    monkeypatch.setattr("lanbot.bot.time.time", lambda: NOW)
+    session = lan_in_planning(bot, NOW)
+    bot.enter_planning(session, attach=True)
+    assert picture_names(bot.enter_playing(service.get_session(bot.conn, session.id), attach=True)) == []
+
+
+def test_without_attach_files_messages_have_no_banner(bot):
+    message = bot.enter_planning(lan_in_planning(bot, NOW), attach=False)
+    assert picture_names(message) == [] and len(message["embeds"]) == 1
+
+
+def test_only_the_first_box_welcomes_players(bot, monkeypatch):
+    session = lan_in_planning(bot, NOW)
+    session = service.start_playing(bot.conn, service.close_suggestions(bot.conn, session, 1, 20))
+    sent = []
+
+    class Channel:
+        async def send(self, content=None, **kwargs):
+            sent.append((content, kwargs))
+            return SimpleNamespace(id=len(sent))
+
+    async def channel_for(session):
+        return Channel()
+
+    async def attach(session):
+        return True
+
+    monkeypatch.setattr(bot, "channel_for", channel_for)
+    monkeypatch.setattr(bot, "can_attach", attach)
+    asyncio.run(bot.run_session(session, NOW))
+    asyncio.run(bot.run_session(session, NOW + 3600))
+    starts = [(text, picture_names(kwargs)) for text, kwargs in sent if text]
+    assert [pictures for _, pictures in starts] == [["welcome.png"], ["game.png"]]
+    assert ["Welcome to **Winter LAN**" in text for text, _ in starts] == [True, False]
+
+
+def test_a_starting_game_shows_its_own_picture(bot, monkeypatch, tmp_path):
+    path = tmp_path / "quake.jpg"
+    path.write_bytes(b"x")
+    monkeypatch.setattr(bot.images, "cached", lambda url: path)
+    session = service.create_session(bot.conn, 1, 10, "Winter LAN", False, NOW)
+    game = replace(service.suggest(bot.conn, session, 7, "Quake"), image_url="https://example.com/quake.jpg")
+    assert picture_names(bot.start_message(game, attach=True, first=False)) == ["quake.jpg"]
+    assert picture_names(bot.start_message(game, attach=True, first=True)) == ["welcome.png", "quake.jpg"]
+
+
+def test_all_banners_are_there():
+    used = {"suggest", "planning", "ready", "welcome", "game", "ended"}
+    assert {p.stem for p in BANNERS.glob("*.png")} == used

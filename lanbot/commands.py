@@ -50,6 +50,10 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     def session_of(interaction: discord.Interaction) -> service.Session:
         return service.require_open_session(conn, interaction.guild_id)
 
+    def may_attach(interaction: discord.Interaction) -> bool:
+        """Whether replies here can carry files; the command may be used outside the LAN's channel."""
+        return interaction.app_permissions.attach_files
+
     async def post(session: service.Session, **kwargs) -> discord.Message:  # noqa: ANN003
         channel = await bot.channel_for(session)
         if channel is None:
@@ -144,7 +148,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             f"🖥️ **{session.name}** is open for suggestions in <#{session.channel_id}>!\n"
             "Suggest a game with `/suggest`, then vote with 👍 / 👎 under each one. "
             f"⛔ vetoes a game; everyone has {config.veto_limit} vetoes.",
-            embeds=embeds,
+            **bot.with_banner("suggest", may_attach(interaction), *embeds),
         )
         await bot.tick()
 
@@ -197,18 +201,18 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     @lan.command(name="plan", description="Close suggestions now and fill the game pool from the votes")
     async def lan_plan_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        await interaction.response.send_message(**bot.enter_planning(session_of(interaction)))
+        await interaction.response.send_message(**bot.enter_planning(session_of(interaction), may_attach(interaction)))
 
     @lan.command(name="start", description="Start the playing phase now: live votes and ratings")
     async def lan_start_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        await interaction.response.send_message(**bot.enter_playing(session_of(interaction)))
+        await interaction.response.send_message(**bot.enter_playing(session_of(interaction), may_attach(interaction)))
         await bot.tick()
 
     @lan.command(name="end", description="End the LAN now and post the ratings summary")
     async def lan_end_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        session, summary = bot.enter_ended(session_of(interaction))
+        session, summary = bot.enter_ended(session_of(interaction), may_attach(interaction))
         await interaction.response.send_message(**summary)
         await bot.post_feedback(session)
 

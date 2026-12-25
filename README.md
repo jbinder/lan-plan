@@ -41,7 +41,7 @@ You only need Docker with Compose.
    https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=117760
    ```
 
-   **Attach Files** lets the bot post game images from its own cache; without it, cards show the images from the stores' servers instead. Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
+   **Attach Files** lets the bot post game images from its own cache; without it, cards show the images from the stores' servers instead, and phase changes come without a banner. Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
 4. **Configure it:**
 
    ```sh
@@ -106,7 +106,7 @@ An admin sets up a LAN with one command, in the channel where the bot should pos
 /lan create name:Winter LAN suggestions_end:26.12. 20:00 lan_start:27.12. 14:00 lan_end:24:00 slot_minutes:60
 ```
 
-This gives the following outline, and the bot posts an announcement at each change:
+This gives the following outline, and the bot posts an announcement with a banner at each change:
 
 | Phase | When | Admin | Everyone |
 |---|---|---|---|
@@ -148,7 +148,7 @@ This gives the following outline, and the bot posts an announcement at each chan
 ### 3. 🎮 Playing
 
 - **Live vote:** the vote for the first time box opens when the playing phase starts. The vote message has a button for each pool game not played yet, with earlier ratings next to the names. Each player has one vote; clicking it again removes it.
-- **Winner:** when a time box starts, the vote closes and the bot announces the game, with its link. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins. No game is played twice.
+- **Winner:** when a time box starts, the vote closes and the bot announces the game, with its link and picture (a "Game on!" banner if it has none). The LAN's first game comes with a welcome banner. The game with the most votes wins. A tie goes to the better pre-LAN score, then to chance. With no votes at all, the best remaining pre-LAN game wins. No game is played twice.
 - **The box fits the game:** if the winner has a length, its time box takes that length and every later box moves by the difference, so breaks keep their length. Boxes moved past the LAN's end are dropped and the last one ends with the LAN; time freed by a shorter game gets new boxes of the LAN's box length. The announcement says when later boxes moved.
 - **Rate, then vote:** `VOTE_LEAD_MINUTES` before a time box ends, the bot first posts the rating for the current game (1–5 ⭐), then opens the vote for the next box. The rating also asks whether the time was ⏱ too short, 👌 just right or 🐢 too long; later LANs show the answers next to the game's length.
 - **Ratings:** anonymous unless `ratings_public` is on, in which case names are shown without pinging anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far; `/myvotes` shows your pick in the open live vote and the games you haven't rated yet, with links.
@@ -182,6 +182,7 @@ The code is split into these modules:
 - `lanbot/render.py`: the messages
 - `lanbot/stores.py`: the Steam and GOG lookup
 - `lanbot/images.py`: the game image cache
+- `lanbot/banners/`: the banners for phase changes. To change one, edit `assets/build_banners.py` and run it (needs `rsvg-convert` and the font Adwaita Sans).
 
 ## License
 
