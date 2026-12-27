@@ -229,4 +229,50 @@ class CancelReasonModal(discord.ui.Modal, title="What went wrong?"):
         await interaction.client.handle_reason_text(interaction, self.slot_id, self.text.value)
 
 
-ALL_DYNAMIC_ITEMS = (SuggestionVote, SlotVote, Rate, LengthVote, LanRate, FeedbackComment, CancelReason)
+class GameNote(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"lan:n:(?P<slot>\d+)",
+):
+    """Under the rating: opens a form to write a note about the game."""
+
+    def __init__(self, slot_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                emoji="✍️",
+                label="Add a note",
+                style=discord.ButtonStyle.primary,
+                row=1,
+                custom_id=f"lan:n:{slot_id}",
+            )
+        )
+        self.slot_id = slot_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):  # noqa: ANN001
+        return cls(int(match["slot"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.client.handle_note_button(interaction, self.slot_id)
+
+
+class GameNoteModal(discord.ui.Modal, title="Your note about the game"):
+    def __init__(self, slot_id: int, current: str, max_length: int) -> None:
+        super().__init__()
+        self.slot_id = slot_id
+        self.text = discord.ui.TextInput(
+            label="Shown to everyone, also at later LANs",
+            placeholder="e.g. more fun in teams, set up the server before",
+            style=discord.TextStyle.paragraph,
+            default=current or None,
+            required=False,
+            max_length=max_length,
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.client.handle_note_text(interaction, self.slot_id, self.text.value)
+
+
+ALL_DYNAMIC_ITEMS = (
+    SuggestionVote, SlotVote, Rate, LengthVote, LanRate, FeedbackComment, CancelReason, GameNote,
+)

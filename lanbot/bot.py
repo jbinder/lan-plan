@@ -13,7 +13,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from . import render, service
-from .components import ALL_DYNAMIC_ITEMS, CancelReasonModal, FeedbackModal
+from .components import ALL_DYNAMIC_ITEMS, CancelReasonModal, FeedbackModal, GameNoteModal
 from .config import Config
 from .service import PhaseChanged, Session, Slot, UserError
 from .images import ImageCache
@@ -295,6 +295,33 @@ class LanBot(discord.Client):
 
         await self._button(interaction, run)
 
+    async def handle_note_button(self, interaction: discord.Interaction, slot_id: int) -> None:
+        async def run() -> None:
+            slot = service.require_notes_open(self.conn, slot_id, int(time.time()), self.feedback_seconds)
+            self.session_for(interaction, slot.session_id)
+            own = dict(service.notes(self.conn, slot)).get(interaction.user.id, "")
+            await interaction.response.send_modal(GameNoteModal(slot.id, own, service.MAX_NOTE_LENGTH))
+
+        await self._button(interaction, run)
+
+    async def handle_note_text(self, interaction: discord.Interaction, slot_id: int, text: str) -> None:
+        async def run() -> None:
+            now = int(time.time())
+            slot = service.require_notes_open(self.conn, slot_id, now, self.feedback_seconds)
+            session = self.session_for(interaction, slot.session_id)
+            confirmation = service.give_note(
+                self.conn, slot.id, interaction.user.id, text, now, self.feedback_seconds
+            )
+            await interaction.response.send_message(confirmation, ephemeral=True)
+            if interaction.message is not None:
+                embed, view = self.render_rating(session, slot)
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                except discord.HTTPException:
+                    log.warning("Couldn't update a rating message in LAN %r", session.name)
+
+        await self._button(interaction, run)
+
     async def handle_reason_button(self, interaction: discord.Interaction, slot_id: int) -> None:
         async def run() -> None:
             slot = service.require_reasons_open(self.conn, slot_id, int(time.time()), self.feedback_seconds)
@@ -345,6 +372,7 @@ class LanBot(discord.Client):
             names=self.names(session),
             lengths=service.past_lengths(self.conn, session).get(service.normalize(game.name)),
             cancellations=service.past_cancellations(self.conn, session, game.name),
+            notes=service.past_notes(self.conn, session, game.name),
         )
 
     # --- game images ------------------------------------------------------
@@ -418,6 +446,7 @@ class LanBot(discord.Client):
             slot,
             self.names(session),
             service.length_votes(self.conn, slot),
+            service.notes(self.conn, slot),
         )
 
     def render_feedback(self, session: Session):  # noqa: ANN201

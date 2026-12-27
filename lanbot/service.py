@@ -1166,6 +1166,7 @@ def finish_current(
 
 
 MAX_REASON_LENGTH = 200
+MAX_NOTE_LENGTH = 200
 
 
 def cancel_game(
@@ -1559,6 +1560,59 @@ def rate(
     return f"You rated **{game.name}** {'⭐' * stars}."
 
 
+def require_notes_open(conn: sqlite3.Connection, slot_id: int, now: int, feedback_seconds: int) -> Slot:
+    """The played slot, if players can still write a note about its game."""
+    slot = get_slot(conn, slot_id)
+    if slot is None or slot.game_id is None:
+        raise UserError("There is nothing to write about here.")
+    _require_feedback_open(get_session(conn, slot.session_id), now, feedback_seconds)
+    return slot
+
+
+def give_note(
+    conn: sqlite3.Connection, slot_id: int, user_id: int, text: str, now: int, feedback_seconds: int
+) -> str:
+    """Save a player's note about a played game; a new one replaces their old one. Empty deletes it."""
+    text = " ".join(text.split())
+    if len(text) > MAX_NOTE_LENGTH:
+        raise UserError(f"A note can be at most {MAX_NOTE_LENGTH} characters.")
+    with transaction(conn):
+        slot = require_notes_open(conn, slot_id, now, feedback_seconds)
+        if text:
+            conn.execute(
+                "INSERT INTO slot_notes (slot_id, user_id, note) VALUES (?, ?, ?)"
+                " ON CONFLICT (slot_id, user_id) DO UPDATE SET note = excluded.note",
+                (slot.id, user_id, text),
+            )
+        else:
+            conn.execute("DELETE FROM slot_notes WHERE slot_id = ? AND user_id = ?", (slot.id, user_id))
+    return "Thanks! Your note is shown when the game comes up at a later LAN." if text else "Your note was removed."
+
+
+def notes(conn: sqlite3.Connection, slot: Slot) -> list[tuple[int, str]]:
+    """(user_id, note) for a played game, in the order they were given."""
+    return [
+        (r["user_id"], r["note"])
+        for r in conn.execute("SELECT user_id, note FROM slot_notes WHERE slot_id = ? ORDER BY rowid", (slot.id,))
+    ]
+
+
+def past_notes(conn: sqlite3.Connection, session: Session, name: str) -> list[str]:
+    """What players wrote about a game at earlier LANs on this server, newest LAN first."""
+    return [
+        r["note"]
+        for r in conn.execute(
+            "SELECT n.note FROM slot_notes n"
+            " JOIN slots sl ON sl.id = n.slot_id"
+            " JOIN games g ON g.id = sl.game_id"
+            " JOIN sessions s ON s.id = sl.session_id"
+            " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ?"
+            " ORDER BY sl.starts_at DESC, n.rowid",
+            (session.guild_id, session.id, normalize(name)),
+        )
+    ]
+
+
 def rating_summary(conn: sqlite3.Connection, slot: Slot) -> RatingSummary:
     rows = conn.execute(
         "SELECT user_id, stars FROM ratings WHERE slot_id = ? ORDER BY stars DESC, user_id",
@@ -1740,6 +1794,7 @@ class Play:
     lengths: dict[str, int]  # {verdict: votes}
     cancelled: bool = False
     reasons: tuple[str, ...] = ()  # why it was cancelled
+    notes: tuple[str, ...] = ()  # what players wrote about it
 
     @property
     def minutes(self) -> float:
@@ -1770,6 +1825,7 @@ def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -
             r["lan"], slot.starts_at, ends_at, not cancelled and ends_at > now,
             rating_summary(conn, slot), length_votes(conn, slot),
             cancelled, tuple(reason for _, reason in cancel_reasons(conn, slot)),
+            tuple(note for _, note in notes(conn, slot)),
         ))
     return rows[0]["game"], plays
 

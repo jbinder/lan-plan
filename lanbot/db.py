@@ -111,6 +111,14 @@ CREATE TABLE IF NOT EXISTS slot_lengths (
     PRIMARY KEY (slot_id, user_id)
 );
 
+-- What players wrote about a played game, next to their rating. Shown at later LANs.
+CREATE TABLE IF NOT EXISTS slot_notes (
+    slot_id INTEGER NOT NULL REFERENCES slots (id),
+    user_id INTEGER NOT NULL,
+    note    TEXT    NOT NULL,
+    PRIMARY KEY (slot_id, user_id)
+);
+
 -- Feedback on the whole LAN, given after it ends.
 CREATE TABLE IF NOT EXISTS lan_feedback (
     session_id INTEGER NOT NULL REFERENCES sessions (id),

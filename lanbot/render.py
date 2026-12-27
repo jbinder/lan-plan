@@ -7,7 +7,7 @@ from urllib.parse import urlsplit
 
 import discord
 
-from .components import CancelReason, FeedbackComment, LanRate, LengthVote, Rate, SlotVote, SuggestionVote
+from .components import CancelReason, FeedbackComment, GameNote, LanRate, LengthVote, Rate, SlotVote, SuggestionVote
 from .service import (
     PHASE_LABEL,
     Feedback,
@@ -236,6 +236,7 @@ def suggestion(
     names: Names | None = None,
     lengths: PastLength | None = None,
     cancellations: list[tuple[str, list[str]]] = (),
+    notes: Sequence[str] = (),
 ) -> tuple[discord.Embed, discord.ui.View]:
     names = names or {}
     lines = [f"Suggested by {who(game.suggested_by, names)}"]
@@ -258,10 +259,12 @@ def suggestion(
         lines += ["", f"Earlier LANs: {earlier}"]
     if lengths and length_history(lengths):
         lines += ([] if history else [""]) + [f"Play time: {length_history(lengths)}"]
+    if notes:
+        lines += ["", f"📝 Notes from earlier LANs{quotes(notes)}"]
     if cancellations:
         lines.append("")
     for lan, reasons in cancellations:
-        lines.append(f"🛑 Cancelled at {esc(lan)}{cancel_reasons(reasons)}")
+        lines.append(f"🛑 Cancelled at {esc(lan)}{quotes(reasons)}")
     embed = discord.Embed(
         title=f"🎮 {game.name}",
         url=game.link,
@@ -423,6 +426,7 @@ def rating(
     slot: Slot,
     names: Names | None = None,
     lengths: dict[str, int] | None = None,
+    notes: Sequence[tuple[int, str]] = (),
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [
         f"Time box **#{number}** ends {ts(slot.ends_at, 'R')}. How was it?",
@@ -440,22 +444,27 @@ def rating(
         "",
         "You can change your rating until the feedback round after the LAN closes.",
     ]
+    if notes:
+        lines += ["", "📝 **Notes**"]
+    for user, note in notes:
+        lines.append(f"• {f'{who(user, names or {})}: ' if public else ''}{esc(note)}")
     embed = discord.Embed(title=f"⭐ Rate {game.name}", description=clip(lines), colour=GREEN)
     view = discord.ui.View(timeout=None)
     for value in range(1, 6):
         view.add_item(Rate(slot.id, value))
     for verdict in LENGTH_VERDICTS:
         view.add_item(LengthVote(slot.id, verdict))
+    view.add_item(GameNote(slot.id))
     return embed, view
 
 
-MAX_REASONS = 5
+MAX_QUOTES = 5
 
 
-def cancel_reasons(reasons: Sequence[str]) -> str:
-    """`: "crashed on start", "no LAN server"`; empty without reasons."""
-    shown = ", ".join(f'"{esc(r)}"' for r in reasons[:MAX_REASONS])
-    more = f" and {len(reasons) - MAX_REASONS} more" if len(reasons) > MAX_REASONS else ""
+def quotes(texts: Sequence[str]) -> str:
+    """`: "crashed on start", "no LAN server"`; empty without texts."""
+    shown = ", ".join(f'"{esc(t)}"' for t in texts[:MAX_QUOTES])
+    more = f" and {len(texts) - MAX_QUOTES} more" if len(texts) > MAX_QUOTES else ""
     return f": {shown}{more}" if shown else ""
 
 
@@ -512,7 +521,9 @@ def game_history(name: str, plays: list[Play]) -> discord.Embed:
         said = length_verdicts(play.lengths)
         lines.append(("🛑 " if play.cancelled else "⏱ ") + " · ".join(parts + ([said] if said else [])))
         if play.reasons:
-            lines.append(f"Why{cancel_reasons(play.reasons)}")
+            lines.append(f"Why{quotes(play.reasons)}")
+        if play.notes:
+            lines.append(f"📝 Notes{quotes(play.notes)}")
     return discord.Embed(title=f"History of {name}"[:256], description=clip(lines), colour=GREEN)
 
 
