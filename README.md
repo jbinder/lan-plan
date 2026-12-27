@@ -141,6 +141,7 @@ If there are no time boxes, `/lan start` starts the LAN right away in the planni
 
 - The vote for the first game opens at once and stays open, so everyone can vote. The vote message shows how many have.
 - An admin starts the winning game with `/slot start`. Its time box takes the game's length, or the LAN's box length if it has none.
+- To skip the vote, pick a game yourself: `/slot start game:…`. This works at any time, also while a game is running (it ends then) and when no vote is open. It takes any game of the LAN, also one that was played already or isn't in the pool. An open vote closes and its votes don't count.
 - `VOTE_LEAD_MINUTES` before the box ends, or right away with `/slot next`, the rating and the next vote are posted. The next game again waits for `/slot start`, which also ends a game that's still running.
 - Started too early? `/slot revote` undoes the start and opens a new vote. The game can be picked again. This works until its rating is posted.
 - The end stays open: the LAN runs until `/lan end`. If a `lan_end` is set, or added later with `/lan edit`, it ends then.

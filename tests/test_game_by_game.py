@@ -262,3 +262,87 @@ def test_lan_start_command_starts_without_time_boxes(bot, sent, monkeypatch):
 def test_scheduled_start_without_boxes_still_waits_for_the_command(bot):
     with pytest.raises(UserError, match="no time boxes"):
         bot.enter_playing(planned(bot, ("Quake", None)), False)
+
+
+def pick(bot, session, minutes, name):
+    """`/slot start game:…` and the scheduler round after it."""
+    session = service.get_session(bot.conn, session.id)
+    service.start_next_game(bot.conn, session, NOW + minutes * MIN, 60, name)
+    run(bot, session, minutes)
+
+
+def test_an_admin_can_start_a_game_against_the_vote(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", 90)))
+    run(bot, session, 0)
+    vote(bot, session, "Quake")
+    pick(bot, session, 5, "civ")
+    assert "**Civ**" in sent[-1]
+    assert boxes(bot, session) == [(5, 95)]
+    assert [g.name for g in service.candidates(bot.conn, session)] == ["Quake"]
+
+
+def test_an_admin_can_start_a_game_while_another_runs_without_a_vote(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None), ("Doom", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Quake")
+    run(bot, session, 6)
+    assert not any(s.vote_open for s in service.slots(bot.conn, session))
+    pick(bot, session, 15, "Doom")
+    assert sent[-2:-1] == ["⭐ Rate Quake"] and "**Doom**" in sent[-1]
+    assert boxes(bot, session) == [(5, 15), (15, 75)]
+    run(bot, session, 50)  # and then it goes on as usual
+    assert sent[-1] == "🗳️ What do we play next?"
+
+
+def test_a_picked_game_can_be_played_again_when_the_pool_ran_out(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Quake")
+    run(bot, session, 50)
+    pick(bot, session, 60, "Quake")
+    assert boxes(bot, session) == [(5, 60), (60, 120)]
+    assert [g.name for _, g, _ in service.played(bot.conn, session)] == ["Quake", "Quake"]
+
+
+def test_a_picked_start_can_be_undone(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Civ")
+    service.reopen_vote(bot.conn, session, NOW + 6 * MIN)
+    run(bot, session, 6)
+    vote(bot, session, "Quake")
+    go(bot, session, 8)
+    assert "**Quake**" in sent[-1]  # the vote counts again
+
+
+def test_picking_checks_the_game_and_happens_once(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
+    run(bot, session, 0)
+    before = boxes(bot, session)
+    with pytest.raises(UserError):
+        service.start_next_game(bot.conn, session, NOW + MIN, 60, "Unknown")
+    assert boxes(bot, session) == before
+    service.start_next_game(bot.conn, session, NOW + MIN, 60, "Civ")
+    assert not service.delete_game(bot.conn, service.find_game(bot.conn, session, "Civ"))
+    with pytest.raises(UserError, match="already starting"):
+        service.start_next_game(bot.conn, session, NOW + MIN, 60, "Quake")
+
+
+def test_the_start_command_takes_a_game(bot, sent, monkeypatch):
+    register(bot)
+    monkeypatch.setattr("lanbot.commands.discord.Member", SimpleNamespace)
+    monkeypatch.setattr("time.time", lambda: NOW + 5 * MIN)
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
+    run(bot, session, 0)
+    replies = []
+
+    async def reply(text, **kwargs):
+        replies.append(text)
+
+    admin = SimpleNamespace(id=7, roles=[], guild_permissions=SimpleNamespace(manage_guild=True))
+    interaction = SimpleNamespace(
+        guild_id=1, user=admin, permissions=admin.guild_permissions, response=SimpleNamespace(send_message=reply)
+    )
+    asyncio.run(bot.tree.get_command("slot").get_command("start").callback(interaction, "Civ"))
+    assert replies == ["▶️ **Civ** starts now."]
+    assert any("**Civ**" in text for text in sent)

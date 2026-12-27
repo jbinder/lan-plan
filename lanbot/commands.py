@@ -665,13 +665,20 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             await bot.refresh_open_votes(session)
             await bot.tick()
 
-    @slot.command(name="start", description="Game by game: close the vote and start the winning game now")
-    async def slot_start(interaction: discord.Interaction) -> None:
+    @slot.command(name="start", description="Game by game: start the vote's winner now, or a game you pick")
+    @app_commands.describe(game="Start this game instead, whatever the votes say (default: the vote's winner)")
+    async def slot_start(interaction: discord.Interaction, game: str | None = None) -> None:
         require_admin(interaction)
         session = session_of(interaction)
-        service.start_next_game(conn, session, int(time.time()), bot.default_slot_minutes(session))
-        await interaction.response.send_message("▶️ Vote closed, the game starts now.", ephemeral=True)
+        slot = service.start_next_game(conn, session, int(time.time()), bot.default_slot_minutes(session), game)
+        chosen = service.get_game(conn, slot.chosen_game_id) if slot.chosen_game_id else None
+        await interaction.response.send_message(
+            f"▶️ **{render.esc(chosen.name)}** starts now." if chosen else "▶️ Vote closed, the game starts now.",
+            ephemeral=True,
+        )
         await bot.tick()
+
+    slot_start.autocomplete("game")(lan_games)
 
     @slot.command(name="revote", description="Game by game: undo the start of the running game and vote again")
     async def slot_revote(interaction: discord.Interaction) -> None:

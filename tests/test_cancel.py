@@ -1,5 +1,4 @@
 import asyncio
-import sqlite3
 from types import SimpleNamespace
 
 import pytest
@@ -172,15 +171,13 @@ def test_later_lans_show_why_and_learn_no_length(conn):
 
 def test_older_databases_get_the_new_columns(tmp_path):
     path = str(tmp_path / "old.sqlite3")
-    old = sqlite3.connect(path)
-    old.executescript(
-        db.SCHEMA.replace("    cancelled_at      INTEGER,\n", "")
-        .replace("    released          INTEGER NOT NULL DEFAULT 0,", "    released          INTEGER NOT NULL DEFAULT 0")
-        .replace("    play_again        INTEGER NOT NULL DEFAULT 0\n", "")
-    )
+    added = ("chosen_game_id", "play_again", "cancelled_at")
+    old = db.connect(path)
+    for column in added:
+        old.execute(f"ALTER TABLE slots DROP COLUMN {column}")
     old.close()
     columns = {r["name"] for r in db.connect(path).execute("PRAGMA table_info(slots)")}
-    assert {"cancelled_at", "play_again"} <= columns
+    assert set(added) <= columns
 
 
 def test_the_command_and_form_work_together(monkeypatch):

@@ -170,6 +170,7 @@ class Slot:
     adjusted: bool = False
     released: bool = False  # game by game: an admin started it
     cancelled_at: int | None = None
+    chosen_game_id: int | None = None  # picked by an admin, instead of the vote's winner
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -186,6 +187,7 @@ class Slot:
             adjusted=bool(row["adjusted"]),
             released=bool(row["released"]),
             cancelled_at=row["cancelled_at"],
+            chosen_game_id=row["chosen_game_id"],
         )
 
     @property
@@ -834,8 +836,10 @@ def remove_game(
 
 
 def is_played(conn: sqlite3.Connection, game: Game) -> bool:
-    """Whether the game has been picked for a time box."""
-    return conn.execute("SELECT 1 FROM slots WHERE game_id = ?", (game.id,)).fetchone() is not None
+    """Whether the game has been picked for a time box, by vote or by an admin."""
+    return conn.execute(
+        "SELECT 1 FROM slots WHERE game_id = ? OR chosen_game_id = ?", (game.id, game.id)
+    ).fetchone() is not None
 
 
 def is_done(conn: sqlite3.Connection, game: Game) -> bool:
@@ -1323,18 +1327,33 @@ def _require_game_by_game(session: Session) -> None:
         raise UserError("This LAN follows its schedule, so games start on time. Change it with `/slot edit`.")
 
 
-def start_next_game(conn: sqlite3.Connection, session: Session, now: int, default_minutes: int) -> Slot:
+def start_next_game(
+    conn: sqlite3.Connection, session: Session, now: int, default_minutes: int, name: str | None = None
+) -> Slot:
     """Game by game: close the open vote and start its game now. The scheduler then picks the
-    winner. A game still running ends now."""
+    winner. A game still running ends now.
+
+    With `name`, that game of the LAN starts instead, whatever the votes say and also if no vote
+    is open. It may have been played before or not be in the pool: it's the admin's choice.
+    """
     _require_game_by_game(session)
     with transaction(conn):
+        chosen = _game_of_lan(conn, session, name) if name else None
         all_slots = slots(conn, session)
-        slot = next((s for s in all_slots if s.vote_open and not s.released), None)
-        if slot is None:
+        if any(s.released and not s.resolved for s in all_slots):
+            raise UserError("A game is already starting.")
+        slot = next((s for s in all_slots if not s.resolved and (s.vote_open or chosen)), None)
+        if slot is None and chosen is None:
             raise UserError(
-                "No vote is open, so there's no game to start. "
-                "`/slot next` finishes the running game and opens the next vote."
+                "No vote is open, so there's no winner to start. Pick a game with `/slot start game:…`, "
+                "or use `/slot next` to finish the running game and open the next vote."
             )
+        if slot is None:  # no box is waiting, e.g. because the pool ran out
+            if len(all_slots) >= MAX_SLOTS:
+                raise UserError(f"The most is {MAX_SLOTS} time boxes.")
+            slot = get_slot(conn, conn.execute(
+                "INSERT INTO slots (session_id, starts_at, ends_at) VALUES (?, ?, ?)", (session.id, now, now)
+            ).lastrowid)
         ends_at = now + default_minutes * 60
         if session.lan_end and session.lan_end - now >= MIN_SLOT_MINUTES * 60:
             ends_at = min(ends_at, session.lan_end)
@@ -1350,7 +1369,8 @@ def start_next_game(conn: sqlite3.Connection, session: Session, now: int, defaul
                     (later.starts_at + delta, later.ends_at + delta, later.id),
                 )
         conn.execute(
-            "UPDATE slots SET starts_at = ?, ends_at = ?, released = 1 WHERE id = ?", (now, ends_at, slot.id)
+            "UPDATE slots SET starts_at = ?, ends_at = ?, released = 1, chosen_game_id = ? WHERE id = ?",
+            (now, ends_at, chosen.id if chosen else None, slot.id),
         )
     return get_slot(conn, slot.id)
 
@@ -1374,7 +1394,7 @@ def reopen_vote(conn: sqlite3.Connection, session: Session, now: int) -> Game:
         conn.execute("DELETE FROM slot_votes WHERE slot_id = ?", (running.id,))
         conn.execute(
             "UPDATE slots SET resolved = 0, released = 0, game_id = NULL, vote_message_id = NULL,"
-            " fitted_minutes = NULL, adjusted = 0 WHERE id = ?",
+            " fitted_minutes = NULL, adjusted = 0, chosen_game_id = NULL WHERE id = ?",
             (running.id,),
         )
     return game
@@ -1466,7 +1486,8 @@ def resolve_slot(
     conn: sqlite3.Connection, slot: Slot, rng: random.Random | None = None,
     now: int | None = None, default_minutes: int | None = None,
 ) -> Game | None:
-    """Pick the slot's game: most live votes, then best pre-LAN score, then random.
+    """Pick the slot's game: most live votes, then best pre-LAN score, then random. A game
+    chosen by an admin (see start_next_game) goes before all of them.
 
     The box then takes the game's length (see _fit_slot); `default_minutes` is the
     length of boxes added to fill time a shorter game frees.
@@ -1478,8 +1499,8 @@ def resolve_slot(
             return get_game(conn, slot.game_id) if slot.game_id else None
         session = get_session(conn, slot.session_id)
         options = candidates(conn, session)
-        winner = None
-        if options:
+        winner = get_game(conn, slot.chosen_game_id) if slot.chosen_game_id else None
+        if winner is None and options:
             counts = slot_vote_counts(conn, slot)
             scores = {g.id: tally(conn, g.id).score for g in options}
 
