@@ -62,8 +62,19 @@ def test_the_rating_shows_notes_with_names_only_if_public(bot, public):
     embed, view = bot.render_rating(session, slot)
     assert "\\[this](http://x)" in embed.description  # escaped, so not a masked link
     assert ("Ann: see" in embed.description) is public
-    assert ("Ann" in embed.description) is public
+    assert ("Ann ⭐⭐⭐⭐⭐" in embed.description) is public
     assert [i.item.custom_id for i in view.children][-1] == f"lan:n:{slot.id}"
+
+
+def test_anonymous_ratings_show_who_rated_but_not_their_stars(bot):
+    session, slot = played(bot)
+    assert "Rated by" not in bot.render_rating(session, slot)[0].description
+    for user, name, given in ((7, "Zoe", 5), (8, "ann", 1), (9, "Ben", 3)):
+        service.remember_name(bot.conn, 1, user, name)
+        service.rate(bot.conn, slot.id, user, given, NOW, WEEK)
+    text = bot.render_rating(session, slot)[0].description
+    assert "Rated by ann, Ben, Zoe" in text  # by name, not by stars
+    assert "⭐⭐" not in text
 
 
 def test_later_lans_of_the_server_show_the_notes(bot):

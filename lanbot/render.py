@@ -436,6 +436,10 @@ def rating(
     ]
     if public and summary.by_user:
         lines += [""] + [f"{who(user, names or {})} {'⭐' * s}" for user, s in summary.by_user]
+    elif summary.by_user:
+        # by_user is sorted by stars, which would give the ratings away: list the players by name.
+        raters = sorted((user for user, _ in summary.by_user), key=lambda u: ((names or {}).get(u, "").casefold(), u))
+        lines.append(f"Rated by {people(raters, names or {})}")
     said = [f"{lengths[k]}× {label}" for k, label in LENGTH_VERDICTS.items() if (lengths or {}).get(k)]
     lines += [
         "",
