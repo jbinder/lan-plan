@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from urllib.parse import urlsplit
 
 import discord
 
-from .components import FeedbackComment, LanRate, LengthVote, Rate, SlotVote, SuggestionVote
+from .components import CancelReason, FeedbackComment, LanRate, LengthVote, Rate, SlotVote, SuggestionVote
 from .service import (
     PHASE_LABEL,
     Feedback,
@@ -15,6 +16,7 @@ from .service import (
     MyVotes,
     PastLength,
     Phase,
+    Play,
     RankedGame,
     RatingSummary,
     Session,
@@ -78,14 +80,19 @@ def length_label(minutes: float) -> str:
     return f"{hours} h" + (f" {rest} min" if rest else "")
 
 
+def length_verdicts(votes: dict[str, int]) -> str:
+    """"1× just right, 3× too long"; empty without votes."""
+    return ", ".join(f"{votes[k]}× {label}" for k, label in LENGTH_VERDICTS.items() if votes.get(k))
+
+
 def length_history(found: PastLength) -> str:
     """"1 h 50 min at 2 earlier LANs, 3× too long"; empty if nothing is known."""
     parts = []
     if found.minutes is not None:
         parts.append(f"{length_label(found.minutes)} at {found.lans} earlier LAN{'s' if found.lans != 1 else ''}")
-    said = [f"{getattr(found, k)}× {label}" for k, label in LENGTH_VERDICTS.items() if getattr(found, k)]
+    said = length_verdicts({k: getattr(found, k) for k in LENGTH_VERDICTS})
     if said:
-        parts.append(", ".join(said) if parts else "earlier: " + ", ".join(said))
+        parts.append(said if parts else f"earlier: {said}")
     return ", ".join(parts)
 
 
@@ -228,6 +235,7 @@ def suggestion(
     voters: dict[str, list[int]] | None = None,
     names: Names | None = None,
     lengths: PastLength | None = None,
+    cancellations: list[tuple[str, list[str]]] = (),
 ) -> tuple[discord.Embed, discord.ui.View]:
     names = names or {}
     lines = [f"Suggested by {who(game.suggested_by, names)}"]
@@ -250,6 +258,10 @@ def suggestion(
         lines += ["", f"Earlier LANs: {earlier}"]
     if lengths and length_history(lengths):
         lines += ([] if history else [""]) + [f"Play time: {length_history(lengths)}"]
+    if cancellations:
+        lines.append("")
+    for lan, reasons in cancellations:
+        lines.append(f"🛑 Cancelled at {esc(lan)}{cancel_reasons(reasons)}")
     embed = discord.Embed(
         title=f"🎮 {game.name}",
         url=game.link,
@@ -309,7 +321,7 @@ def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) ->
     lines = []
     for number, slot in enumerate(all_slots, start=1):
         if slot.game_id:
-            what = f"**{esc(games[slot.game_id].name)}**"
+            what = f"**{esc(games[slot.game_id].name)}**" + (" (cancelled)" if slot.cancelled_at else "")
         elif slot.resolved:
             what = "no game left"
         elif slot.vote_open:
@@ -437,14 +449,71 @@ def rating(
     return embed, view
 
 
+MAX_REASONS = 5
+
+
+def cancel_reasons(reasons: Sequence[str]) -> str:
+    """`: "crashed on start", "no LAN server"`; empty without reasons."""
+    shown = ", ".join(f'"{esc(r)}"' for r in reasons[:MAX_REASONS])
+    more = f" and {len(reasons) - MAX_REASONS} more" if len(reasons) > MAX_REASONS else ""
+    return f": {shown}{more}" if shown else ""
+
+
+def cancelled(
+    game: Game, slot: Slot, reasons: list[tuple[int, str]], public: bool, names: Names | None = None,
+    play_again: bool = False,
+) -> tuple[discord.Embed, discord.ui.View]:
+    """Tells everyone a game was cancelled and asks what went wrong."""
+    lines = [
+        f"Stopped after {length_label((slot.cancelled_at - slot.starts_at) / 60)}. "
+        + ("You can vote for it again." if play_again else "It's out of the votes for this LAN."),
+        "",
+        "What went wrong? Your answers are shown when the game comes up at a later LAN.",
+    ]
+    if reasons:
+        lines.append("")
+    for user, reason in reasons:
+        lines.append(f"• {f'{who(user, names or {})}: ' if public else ''}{esc(reason)}")
+    embed = discord.Embed(title=f"🛑 {game.name} was cancelled"[:256], description=clip(lines), colour=RED)
+    view = discord.ui.View(timeout=None)
+    view.add_item(CancelReason(slot.id))
+    return embed, view
+
+
 def ratings(session: Session, played: list[tuple[Slot, Game, RatingSummary]], title: str) -> discord.Embed:
     ordered = sorted(played, key=lambda p: (p[2].average is None, -(p[2].average or 0)))
     lines = [
-        f"**{i}.** {esc(game.name)}: {stars(summary.average)} ({summary.count})"
+        f"**{i}.** {esc(game.name)}: "
+        + ("🛑 cancelled" if slot.cancelled_at and not summary.count else f"{stars(summary.average)} ({summary.count})")
         + (f" · [rate]({message_link(session, slot.rating_message_id)})" if slot.rating_message_id else "")
         for i, (slot, game, summary) in enumerate(ordered, start=1)
     ] or ["No games played yet."]
     return discord.Embed(title=title, description=clip(lines), colour=GREEN)
+
+
+def game_history(name: str, plays: list[Play]) -> discord.Embed:
+    """Every time a game was played on this server, newest first, with how long each took."""
+    lines = []
+    finished = [p.minutes for p in plays if not p.running and not p.cancelled]
+    if finished:
+        times = "once" if len(finished) == 1 else f"{len(finished)} times"
+        average = sum(finished) / len(finished)
+        lines += [f"Played {times}, {length_label(average)}{' on average' if len(finished) > 1 else ''}.", ""]
+    for play in plays:
+        if play.running:
+            when, took = ts(play.starts_at, "f"), "running now"
+        else:
+            when, took = f"{ts(play.starts_at, 'f')} – {ts(play.ends_at, 't')}", length_label(play.minutes)
+        if play.cancelled:
+            took = f"cancelled after {took}"
+        parts = [f"**{took}**", when, esc(play.lan)]
+        if play.rating.count:
+            parts.append(f"{stars(play.rating.average)} ({play.rating.count})")
+        said = length_verdicts(play.lengths)
+        lines.append(("🛑 " if play.cancelled else "⏱ ") + " · ".join(parts + ([said] if said else [])))
+        if play.reasons:
+            lines.append(f"Why{cancel_reasons(play.reasons)}")
+    return discord.Embed(title=f"History of {name}"[:256], description=clip(lines), colour=GREEN)
 
 
 VOTE_GROUPS = (

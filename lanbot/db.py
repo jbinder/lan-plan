@@ -72,7 +72,19 @@ CREATE TABLE IF NOT EXISTS slots (
     -- 1 once the box's end was changed while its game ran (/slot edit, /slot next).
     adjusted          INTEGER NOT NULL DEFAULT 0,
     -- Game by game: 1 once an admin started the box's game with /slot start.
-    released          INTEGER NOT NULL DEFAULT 0
+    released          INTEGER NOT NULL DEFAULT 0,
+    -- When the game was cancelled (/slot cancel), e.g. because of technical problems.
+    cancelled_at      INTEGER,
+    -- 1 if the cancelled game can be voted for again at this LAN.
+    play_again        INTEGER NOT NULL DEFAULT 0
+);
+
+-- Why a game was cancelled, in the players' words. Shown at later LANs.
+CREATE TABLE IF NOT EXISTS cancel_reasons (
+    slot_id INTEGER NOT NULL REFERENCES slots (id),
+    user_id INTEGER NOT NULL,
+    reason  TEXT    NOT NULL,
+    PRIMARY KEY (slot_id, user_id)
 );
 
 CREATE TABLE IF NOT EXISTS slot_votes (
@@ -149,6 +161,8 @@ _ADDED_COLUMNS = [
     ("slots", "fitted_minutes", "INTEGER"),
     ("slots", "adjusted", "INTEGER NOT NULL DEFAULT 0"),
     ("slots", "released", "INTEGER NOT NULL DEFAULT 0"),
+    ("slots", "cancelled_at", "INTEGER"),
+    ("slots", "play_again", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 

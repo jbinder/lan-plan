@@ -169,6 +169,7 @@ class Slot:
     fitted_minutes: int | None = None
     adjusted: bool = False
     released: bool = False  # game by game: an admin started it
+    cancelled_at: int | None = None
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -184,6 +185,7 @@ class Slot:
             fitted_minutes=row["fitted_minutes"],
             adjusted=bool(row["adjusted"]),
             released=bool(row["released"]),
+            cancelled_at=row["cancelled_at"],
         )
 
     @property
@@ -836,6 +838,13 @@ def is_played(conn: sqlite3.Connection, game: Game) -> bool:
     return conn.execute("SELECT 1 FROM slots WHERE game_id = ?", (game.id,)).fetchone() is not None
 
 
+def is_done(conn: sqlite3.Connection, game: Game) -> bool:
+    """Whether the game was played and can't be voted for again (see cancel_game)."""
+    return conn.execute(
+        "SELECT 1 FROM slots WHERE game_id = ? AND play_again = 0", (game.id,)
+    ).fetchone() is not None
+
+
 def delete_game(conn: sqlite3.Connection, game: Game) -> bool:
     """Delete a game and its votes, unless it's been picked for a time box. No permission checks."""
     with transaction(conn):
@@ -853,7 +862,7 @@ def pool_remove(conn: sqlite3.Connection, session: Session, name: str) -> Game:
     game = find_game(conn, session, name)
     if game is None or not game.in_pool:
         raise UserError(f"**{clean_name(name)}** is not in the pool.")
-    if is_played(conn, game):
+    if is_done(conn, game):
         raise UserError(f"**{game.name}** has already been picked for a time box, so it stays.")
     with transaction(conn):
         conn.execute("UPDATE games SET in_pool = 0 WHERE id = ?", (game.id,))
@@ -865,10 +874,11 @@ def pool_remove(conn: sqlite3.Connection, session: Session, name: str) -> Game:
 
 
 def candidates(conn: sqlite3.Connection, session: Session) -> list[Game]:
-    """Pool games that have not been picked for a slot yet (no game is played twice)."""
+    """Pool games that have not been picked for a slot yet (no game is played twice), and
+    cancelled ones that may be played again."""
     rows = conn.execute(
         "SELECT * FROM games WHERE session_id = ? AND in_pool = 1"
-        " AND id NOT IN (SELECT game_id FROM slots WHERE session_id = ? AND game_id IS NOT NULL)"
+        " AND id NOT IN (SELECT game_id FROM slots WHERE session_id = ? AND game_id IS NOT NULL AND play_again = 0)"
         " ORDER BY name COLLATE NOCASE",
         (session.id, session.id),
     ).fetchall()
@@ -1141,7 +1151,7 @@ def finish_current(
     require_phase(session, Phase.PLAYING)
     with transaction(conn):
         running = next((s for s in slots(conn, session) if s.resolved and s.starts_at <= now < s.ends_at), None)
-        if running is None or running.game_id is None:
+        if running is None or running.game_id is None or running.cancelled_at is not None:
             raise UserError("No game is running right now.")
         new_end = now + lead_seconds
         if new_end >= running.ends_at or running.rating_message_id is not None:
@@ -1149,6 +1159,96 @@ def finish_current(
         _move_end(conn, session, running, new_end, now, default_minutes)
         conn.execute("UPDATE slots SET adjusted = 1 WHERE id = ?", (running.id,))
     return get_slot(conn, running.id)
+
+
+MAX_REASON_LENGTH = 200
+
+
+def cancel_game(
+    conn: sqlite3.Connection, session: Session, user_id: int, now: int, lead_seconds: int,
+    default_minutes: int, reason: str | None = None, play_again: bool = False,
+) -> Slot:
+    """Stop the running game, e.g. because of technical problems. It isn't rated, teaches no
+    length, and is only voted on again with `play_again`. The next vote comes right away.
+
+    With a schedule, the next game starts in `lead_seconds`. Game by game, it waits for an admin;
+    there a game can also be cancelled after its box ended, until the next one starts.
+    """
+    require_phase(session, Phase.PLAYING)
+    with transaction(conn):
+        started = [s for s in slots(conn, session) if s.resolved]
+        running = started[-1] if started else None
+        if (
+            running is None or running.game_id is None or running.cancelled_at is not None
+            or (now >= running.ends_at and not session.game_by_game)
+        ):
+            raise UserError("No game is running right now. To remove a time box that hasn't started, use `/slot remove`.")
+        if session.game_by_game:
+            conn.execute("UPDATE slots SET ends_at = ? WHERE id = ?", (min(running.ends_at, now), running.id))
+        elif now + lead_seconds < running.ends_at:
+            _move_end(conn, session, running, now + lead_seconds, now, default_minutes)
+        conn.execute(
+            "UPDATE slots SET cancelled_at = ?, play_again = ? WHERE id = ?", (now, int(play_again), running.id)
+        )
+        if len(candidates(conn, session)) > MAX_VOTE_OPTIONS:
+            raise UserError(f"The pool already has {MAX_VOTE_OPTIONS} games to vote on, so this one can't go back in.")
+        if reason and reason.strip():
+            _save_reason(conn, running.id, user_id, reason)
+    return get_slot(conn, running.id)
+
+
+def _save_reason(conn: sqlite3.Connection, slot_id: int, user_id: int, text: str) -> None:
+    text = " ".join(text.split())
+    if len(text) > MAX_REASON_LENGTH:
+        raise UserError(f"The reason can be at most {MAX_REASON_LENGTH} characters.")
+    if text:
+        conn.execute(
+            "INSERT INTO cancel_reasons (slot_id, user_id, reason) VALUES (?, ?, ?)"
+            " ON CONFLICT (slot_id, user_id) DO UPDATE SET reason = excluded.reason",
+            (slot_id, user_id, text),
+        )
+    else:
+        conn.execute("DELETE FROM cancel_reasons WHERE slot_id = ? AND user_id = ?", (slot_id, user_id))
+
+
+def require_reasons_open(conn: sqlite3.Connection, slot_id: int, now: int, feedback_seconds: int) -> Slot:
+    """The cancelled slot, if players can still say what went wrong."""
+    slot = get_slot(conn, slot_id)
+    if slot is None or slot.cancelled_at is None:
+        raise UserError("This game wasn't cancelled.")
+    _require_feedback_open(get_session(conn, slot.session_id), now, feedback_seconds)
+    return slot
+
+
+def give_reason(
+    conn: sqlite3.Connection, slot_id: int, user_id: int, text: str, now: int, feedback_seconds: int
+) -> str:
+    """Save what went wrong for a player; a new text replaces their old one. Empty deletes it."""
+    with transaction(conn):
+        slot = require_reasons_open(conn, slot_id, now, feedback_seconds)
+        _save_reason(conn, slot.id, user_id, text)
+    return "Thanks! This is shown when the game comes up at a later LAN." if text.strip() else "Your answer was removed."
+
+
+def cancel_reasons(conn: sqlite3.Connection, slot: Slot) -> list[tuple[int, str]]:
+    """(user_id, reason) for a cancelled game, in the order they were given."""
+    return [
+        (r["user_id"], r["reason"])
+        for r in conn.execute("SELECT user_id, reason FROM cancel_reasons WHERE slot_id = ? ORDER BY rowid", (slot.id,))
+    ]
+
+
+def past_cancellations(conn: sqlite3.Connection, session: Session, name: str) -> list[tuple[str, list[str]]]:
+    """The last times a game was cancelled at earlier LANs on this server: (LAN name, reasons)."""
+    rows = conn.execute(
+        "SELECT sl.*, s.name AS lan FROM slots sl"
+        " JOIN games g ON g.id = sl.game_id"
+        " JOIN sessions s ON s.id = sl.session_id"
+        " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ? AND sl.cancelled_at IS NOT NULL"
+        " ORDER BY sl.starts_at DESC LIMIT 3",
+        (session.guild_id, session.id, normalize(name)),
+    ).fetchall()
+    return [(r["lan"], [reason for _, reason in cancel_reasons(conn, Slot.from_row(r))]) for r in rows]
 
 
 def remove_slot(conn: sqlite3.Connection, session: Session, number: int) -> Slot:
@@ -1263,7 +1363,7 @@ def reopen_vote(conn: sqlite3.Connection, session: Session, now: int) -> Game:
         all_slots = slots(conn, session)
         started = [s for s in all_slots if s.resolved]
         running = started[-1] if started else None
-        if running is None or running.game_id is None or now >= running.ends_at:
+        if running is None or running.game_id is None or running.cancelled_at is not None or now >= running.ends_at:
             raise UserError("No game is running right now.")
         upcoming = [s for s in all_slots if not s.resolved]
         if running.rating_message_id is not None or any(s.vote_message_id is not None for s in upcoming):
@@ -1288,6 +1388,7 @@ def due_actions(all_slots: list[Slot], now: int, lead_seconds: int, by_hand: boo
       remaining time is under the lead time (the first slot opens right away).
     - A slot with a game gets its rating message ("rate") when the vote for
       the next slot is due, just before that vote opens: rate first, then vote.
+    - A cancelled game isn't rated.
     - `by_hand` (game by game): a slot also waits until an admin has started it.
     """
     actions: list[Action] = []
@@ -1308,7 +1409,8 @@ def due_actions(all_slots: list[Slot], now: int, lead_seconds: int, by_hand: boo
                     actions.append(Action("open_vote", slot))
         no_game = slot.resolved and slot.game_id is None
         rate_at = max(slot.starts_at, slot.ends_at - lead_seconds)
-        if resolved and not no_game and slot.rating_message_id is None and now >= rate_at:
+        unrated = not no_game and slot.cancelled_at is None and slot.rating_message_id is None
+        if resolved and unrated and now >= rate_at:
             actions.append(Action("rate", slot))
         previous, previous_resolved = slot, resolved
     return actions
@@ -1509,7 +1611,7 @@ def past_lengths(conn: sqlite3.Connection, session: Session) -> dict[str, PastLe
         " FROM slots sl"
         " JOIN games g ON g.id = sl.game_id"
         " JOIN sessions s ON s.id = sl.session_id"
-        " WHERE s.guild_id = ? AND s.id != ? AND sl.resolved = 1"
+        " WHERE s.guild_id = ? AND s.id != ? AND sl.resolved = 1 AND sl.cancelled_at IS NULL"
         "   AND (sl.fitted_minutes IS NOT NULL OR sl.adjusted = 1)"
         "   AND (s.ended_at IS NULL OR sl.ends_at <= s.ended_at)"
         "   AND NOT (s.lan_end IS NOT NULL AND sl.ends_at >= s.lan_end"
@@ -1524,7 +1626,7 @@ def past_lengths(conn: sqlite3.Connection, session: Session) -> dict[str, PastLe
         " JOIN slots sl ON sl.id = l.slot_id"
         " JOIN games g ON g.id = sl.game_id"
         " JOIN sessions s ON s.id = sl.session_id"
-        " WHERE s.guild_id = ? AND s.id != ?"
+        " WHERE s.guild_id = ? AND s.id != ? AND sl.cancelled_at IS NULL"
         " GROUP BY g.norm_name, l.verdict",
         (session.guild_id, session.id),
     ).fetchall()
@@ -1606,6 +1708,68 @@ def played(conn: sqlite3.Connection, session: Session) -> list[tuple[Slot, Game,
 
 
 @dataclass(frozen=True)
+class Play:
+    """One time a game was played, at any LAN of a server."""
+
+    lan: str
+    starts_at: int
+    ends_at: int  # when it really ended, if it was cancelled or the LAN was ended during the game
+    running: bool
+    rating: RatingSummary
+    lengths: dict[str, int]  # {verdict: votes}
+    cancelled: bool = False
+    reasons: tuple[str, ...] = ()  # why it was cancelled
+
+    @property
+    def minutes(self) -> float:
+        return (self.ends_at - self.starts_at) / 60
+
+
+def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -> tuple[str, list[Play]]:
+    """The game's name and every time it was played on this server, newest first."""
+    rows = conn.execute(
+        "SELECT sl.*, g.name AS game, s.name AS lan, s.ended_at FROM slots sl"
+        " JOIN games g ON g.id = sl.game_id"
+        " JOIN sessions s ON s.id = sl.session_id"
+        " WHERE s.guild_id = ? AND g.norm_name = ? AND sl.resolved = 1"
+        "   AND (s.ended_at IS NULL OR sl.starts_at < s.ended_at)"
+        " ORDER BY sl.starts_at DESC",
+        (guild_id, normalize(name)),
+    ).fetchall()
+    if not rows:
+        raise UserError(f"**{clean_name(name)}** hasn't been played on this server yet.")
+    plays = []
+    for r in rows:
+        slot = Slot.from_row(r)
+        cancelled = slot.cancelled_at is not None
+        ends_at = slot.cancelled_at if cancelled else slot.ends_at
+        if r["ended_at"]:
+            ends_at = min(ends_at, r["ended_at"])
+        plays.append(Play(
+            r["lan"], slot.starts_at, ends_at, not cancelled and ends_at > now,
+            rating_summary(conn, slot), length_votes(conn, slot),
+            cancelled, tuple(reason for _, reason in cancel_reasons(conn, slot)),
+        ))
+    return rows[0]["game"], plays
+
+
+def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int = 25) -> list[str]:
+    """Names of the games played on this server, for autocomplete; the newest spelling of each."""
+    names: dict[str, str] = {}
+    for r in conn.execute(
+        "SELECT g.name, g.norm_name FROM slots sl"
+        " JOIN games g ON g.id = sl.game_id"
+        " JOIN sessions s ON s.id = sl.session_id"
+        " WHERE s.guild_id = ? AND sl.resolved = 1 ORDER BY sl.starts_at DESC",
+        (guild_id,),
+    ):
+        names.setdefault(r["norm_name"], r["name"])
+    needle = normalize(typed)
+    matches = sorted((n for n in names if needle in n), key=lambda n: (not n.startswith(needle), n))
+    return [names[n] for n in matches[:limit]]
+
+
+@dataclass(frozen=True)
 class MyVotes:
     """One player's votes and ratings in a LAN, for their personal overview."""
 
@@ -1638,7 +1802,7 @@ def my_votes(conn: sqlite3.Connection, session: Session, user_id: int, veto_limi
                 "SELECT game_id FROM slot_votes WHERE slot_id = ? AND user_id = ?", (slot.id, user_id)
             ).fetchone()
             live.append((number, slot, get_game(conn, row["game_id"]) if row else None))
-        if slot.game_id is not None:
+        if slot.game_id is not None and (slot.cancelled_at is None or slot.rating_message_id is not None):
             row = conn.execute(
                 "SELECT stars FROM ratings WHERE slot_id = ? AND user_id = ?", (slot.id, user_id)
             ).fetchone()

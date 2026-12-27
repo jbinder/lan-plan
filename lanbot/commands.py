@@ -354,7 +354,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 "An admin can add it with `/pool add`."
             )
         if existing is not None and session.open_mode and existing.message_id:
-            state = "has already been played" if service.is_played(conn, existing) else "is already in the pool"
+            state = "has already been played" if service.is_done(conn, existing) else "is already in the pool"
             raise UserError(f"**{existing.name}** {state}: {render.message_link(session, existing.message_id)}")
         new_game = service.suggest(conn, session, interaction.user.id, game, details)
         await bot.images.fetch(new_game.image_url)
@@ -406,7 +406,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     suggest.autocomplete("link")(link_choices)
 
     game_group = app_commands.Group(
-        name="game", description="Change or remove a game of this LAN", guild_only=True
+        name="game", description="Change or remove a game of this LAN, or see its history", guild_only=True
     )
 
     @game_group.command(name="edit", description="Rename a game or change its link, players or length (suggester or admins)")
@@ -465,6 +465,19 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         removed = service.remove_game(conn, session, game, interaction.user.id, is_admin(interaction))
         await interaction.response.send_message(f"🗑️ Removed **{removed.name}**.", ephemeral=True)
         await bot.forget_game(session, removed)
+
+    @game_group.command(name="history", description="Show every time a game was played here, and how long it took")
+    @app_commands.describe(game="A game played at this or an earlier LAN")
+    async def game_history(interaction: discord.Interaction, game: str) -> None:
+        name, plays = service.game_history(conn, interaction.guild_id, game, int(time.time()))
+        await interaction.response.send_message(embed=render.game_history(name, plays), ephemeral=True)
+
+    @game_history.autocomplete("game")
+    async def played_games(interaction: discord.Interaction, current: str):  # noqa: ANN202
+        return [
+            app_commands.Choice(name=name, value=name)
+            for name in service.played_names(conn, interaction.guild_id, current)
+        ]
 
     async def lan_games(interaction: discord.Interaction, current: str):  # noqa: ANN202
         session = service.open_session(conn, interaction.guild_id)
@@ -623,6 +636,34 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             ephemeral=True,
         )
         await bot.tick()
+
+    @slot.command(name="cancel", description="Stop the running game, e.g. for tech issues, and ask everyone what went wrong")
+    @app_commands.describe(
+        reason="What went wrong; shown to everyone, also when the game comes up at a later LAN",
+        play_again="Put the game back in the votes for this LAN (default: no)",
+    )
+    async def slot_cancel(
+        interaction: discord.Interaction,
+        reason: app_commands.Range[str, 1, service.MAX_REASON_LENGTH] | None = None,
+        play_again: bool = False,
+    ) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        cancelled = service.cancel_game(
+            conn, session, interaction.user.id, int(time.time()), config.vote_lead_minutes * 60,
+            bot.default_slot_minutes(session), reason, play_again,
+        )
+        await interaction.response.send_message(
+            "🛑 Cancelled. The next vote is open or comes now"
+            + ("; start the next game with `/slot start`." if session.game_by_game else "."),
+            ephemeral=True,
+        )
+        embed, view = bot.render_cancelled(session, cancelled)
+        try:
+            await post(session, embed=embed, view=view)
+        finally:  # the game is cancelled either way, so the votes go on
+            await bot.refresh_open_votes(session)
+            await bot.tick()
 
     @slot.command(name="start", description="Game by game: close the vote and start the winning game now")
     async def slot_start(interaction: discord.Interaction) -> None:

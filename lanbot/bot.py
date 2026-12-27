@@ -13,7 +13,7 @@ from discord import app_commands
 from discord.ext import tasks
 
 from . import render, service
-from .components import ALL_DYNAMIC_ITEMS, FeedbackModal
+from .components import ALL_DYNAMIC_ITEMS, CancelReasonModal, FeedbackModal
 from .config import Config
 from .service import PhaseChanged, Session, Slot, UserError
 from .images import ImageCache
@@ -295,7 +295,41 @@ class LanBot(discord.Client):
 
         await self._button(interaction, run)
 
+    async def handle_reason_button(self, interaction: discord.Interaction, slot_id: int) -> None:
+        async def run() -> None:
+            slot = service.require_reasons_open(self.conn, slot_id, int(time.time()), self.feedback_seconds)
+            self.session_for(interaction, slot.session_id)
+            own = dict(service.cancel_reasons(self.conn, slot)).get(interaction.user.id, "")
+            await interaction.response.send_modal(CancelReasonModal(slot.id, own, service.MAX_REASON_LENGTH))
+
+        await self._button(interaction, run)
+
+    async def handle_reason_text(self, interaction: discord.Interaction, slot_id: int, text: str) -> None:
+        async def run() -> None:
+            now = int(time.time())
+            slot = service.require_reasons_open(self.conn, slot_id, now, self.feedback_seconds)
+            session = self.session_for(interaction, slot.session_id)
+            confirmation = service.give_reason(
+                self.conn, slot.id, interaction.user.id, text, now, self.feedback_seconds
+            )
+            await interaction.response.send_message(confirmation, ephemeral=True)
+            if interaction.message is not None:
+                embed, view = self.render_cancelled(session, slot)
+                try:
+                    await interaction.message.edit(embed=embed, view=view)
+                except discord.HTTPException:
+                    log.warning("Couldn't update the message of a cancelled game in LAN %r", session.name)
+
+        await self._button(interaction, run)
+
     # --- rendering helpers ------------------------------------------------
+
+    def render_cancelled(self, session: Session, slot: Slot):  # noqa: ANN201
+        game = service.get_game(self.conn, slot.game_id)
+        return render.cancelled(
+            game, slot, service.cancel_reasons(self.conn, slot), session.ratings_public, self.names(session),
+            play_again=not service.is_done(self.conn, game),
+        )
 
     def render_suggestion(self, session: Session, game: service.Game, attach: bool = False):  # noqa: ANN201
         tally = service.tally(self.conn, game.id)
@@ -310,6 +344,7 @@ class LanBot(discord.Client):
             voters=service.voters(self.conn, game.id),
             names=self.names(session),
             lengths=service.past_lengths(self.conn, session).get(service.normalize(game.name)),
+            cancellations=service.past_cancellations(self.conn, session, game.name),
         )
 
     # --- game images ------------------------------------------------------

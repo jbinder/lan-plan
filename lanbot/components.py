@@ -187,4 +187,46 @@ class FeedbackModal(discord.ui.Modal, title="Feedback for the LAN"):
         await interaction.client.handle_feedback_text(interaction, self.session_id, self.text.value)
 
 
-ALL_DYNAMIC_ITEMS = (SuggestionVote, SlotVote, Rate, LengthVote, LanRate, FeedbackComment)
+class CancelReason(
+    discord.ui.DynamicItem[discord.ui.Button],
+    template=r"lan:x:(?P<slot>\d+)",
+):
+    """Under a cancelled game: opens a form to say what went wrong."""
+
+    def __init__(self, slot_id: int) -> None:
+        super().__init__(
+            discord.ui.Button(
+                emoji="✍️",
+                label="What went wrong?",
+                style=discord.ButtonStyle.primary,
+                custom_id=f"lan:x:{slot_id}",
+            )
+        )
+        self.slot_id = slot_id
+
+    @classmethod
+    async def from_custom_id(cls, interaction, item, match):  # noqa: ANN001
+        return cls(int(match["slot"]))
+
+    async def callback(self, interaction: discord.Interaction) -> None:
+        await interaction.client.handle_reason_button(interaction, self.slot_id)
+
+
+class CancelReasonModal(discord.ui.Modal, title="What went wrong?"):
+    def __init__(self, slot_id: int, current: str, max_length: int) -> None:
+        super().__init__()
+        self.slot_id = slot_id
+        self.text = discord.ui.TextInput(
+            label="Shown to everyone, also at later LANs",
+            placeholder="e.g. crashed on start, no LAN server, too few licences",
+            default=current or None,
+            required=False,
+            max_length=max_length,
+        )
+        self.add_item(self.text)
+
+    async def on_submit(self, interaction: discord.Interaction) -> None:
+        await interaction.client.handle_reason_text(interaction, self.slot_id, self.text.value)
+
+
+ALL_DYNAMIC_ITEMS = (SuggestionVote, SlotVote, Rate, LengthVote, LanRate, FeedbackComment, CancelReason)
