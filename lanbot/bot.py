@@ -369,6 +369,7 @@ class LanBot(discord.Client):
             service.slot_vote_counts(self.conn, slot),
             service.past_ratings(self.conn, session),
             past_lengths=service.past_lengths(self.conn, session),
+            open_mode=session.open_mode,
         )
 
     def render_rating(self, session: Session, slot: Slot):  # noqa: ANN201
@@ -399,7 +400,8 @@ class LanBot(discord.Client):
         games = service.pool(self.conn, session)
         scores = {g.id: service.tally(self.conn, g.id) for g in games}
         return render.pool(
-            session, games, scores, self.config.pool_size, service.past_ratings(self.conn, session),
+            session, games, scores, None if session.open_mode else self.config.pool_size,
+            service.past_ratings(self.conn, session),
             service.past_lengths(self.conn, session),
         )
 
@@ -424,10 +426,20 @@ class LanBot(discord.Client):
         until = (
             f" until the LAN starts {render.ts(session.lan_start, 'R')}" if session.lan_start else ""
         )
+        if session.open_mode:
+            intro = (
+                f"📋 Planning phase for **{session.name}**{until}.\n"
+                "The suggested games are in the pool, except vetoed ones. Suggestions stay open: "
+                "a game you add with `/suggest` goes straight into the pool. "
+            )
+        else:
+            intro = (
+                f"📋 Suggestions for **{session.name}** are closed. Planning phase{until}.\n"
+                "The pool was filled from the votes. "
+            )
         return {
             "content": (
-                f"📋 Suggestions for **{session.name}** are closed. Planning phase{until}.\n"
-                "The pool was filled from the votes. Admins can add any game with `/pool add`, "
+                f"{intro}Admins can add any game with `/pool add`, "
                 "suggested or not, remove games with `/pool remove`, and adjust the time boxes "
                 "with `/slot edit`."
             ),
@@ -443,6 +455,7 @@ class LanBot(discord.Client):
                 f"🚀 **{session.name}** is starting! Near the end of each time box I'll ask you "
                 "to rate the current game, then open the vote for the next one. "
                 "No game is played twice."
+                + ("\nYou can still add games to the votes with `/suggest`." if session.open_mode else "")
             ),
             **self.with_banner("ready", attach and waiting, self.schedule_embed(session)),
         }
@@ -665,7 +678,7 @@ class LanBot(discord.Client):
                 attach = await self.can_attach(session)
                 if winner is not None:
                     await self.images.fetch(winner.image_url)
-                text = render.announcement(number, slot, winner, moved_by)
+                text = render.announcement(number, slot, winner, moved_by, session.open_mode)
                 if first:
                     text = f"🎉 Welcome to **{session.name}**!\n{text}"
                 await channel.send(text, **self.start_message(winner, attach, first))
@@ -674,11 +687,14 @@ class LanBot(discord.Client):
             elif action.kind == "open_vote":
                 options = service.candidates(self.conn, session)
                 embed, view = render.slot_vote(
-                    number, slot, options, {}, service.past_ratings(self.conn, session), past_lengths=lengths
+                    number, slot, options, {}, service.past_ratings(self.conn, session), past_lengths=lengths,
+                    open_mode=session.open_mode,
                 )
                 kwargs = {"embed": embed} if view is None else {"embed": embed, "view": view}
                 message = await channel.send(**kwargs)
                 service.set_vote_message(self.conn, slot, message.id)
+                if service.candidates(self.conn, session) != options:  # suggested while it was being posted
+                    await self.refresh_open_votes(session)
             elif action.kind == "rate" and slot.game_id is not None:
                 embed, view = self.render_rating(session, slot)
                 message = await channel.send(embed=embed, view=view)

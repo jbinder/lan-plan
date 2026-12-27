@@ -7,6 +7,7 @@ import pytest
 
 from lanbot import db, service
 from lanbot.bot import BANNERS, LanBot
+from lanbot.commands import register
 from lanbot.config import Config
 from lanbot.service import UserError
 
@@ -276,3 +277,108 @@ def test_a_starting_game_shows_its_own_picture(bot, monkeypatch, tmp_path):
 def test_all_banners_are_there():
     used = {"suggest", "planning", "ready", "welcome", "game", "ended"}
     assert {p.stem for p in BANNERS.glob("*.png")} == used
+
+
+# --- open mode ------------------------------------------------------------
+
+
+class FakeChannel:
+    """Records what's sent and edited."""
+
+    def __init__(self, error=None):
+        self.error = error
+        self.sent, self.edited = [], []
+
+    async def send(self, content=None, **kwargs):
+        if self.error:
+            raise self.error
+        self.sent.append(kwargs)
+        return SimpleNamespace(id=1000 + len(self.sent), jump_url="https://discord.com/x")
+
+    def get_partial_message(self, message_id):
+        async def edit(**kwargs):
+            self.edited.append((message_id, kwargs))
+
+        return SimpleNamespace(edit=edit)
+
+
+def open_lan_while_voting(bot, monkeypatch, open_mode=True, error=None):
+    """A LAN in the playing phase whose first live vote (message 50) is open with Quake and Civ."""
+    register(bot)
+    session = lan_in_planning(bot, NOW + 600)
+    session = service.set_open_mode(bot.conn, session, open_mode, 1)
+    session = service.start_playing(bot.conn, service.close_suggestions(bot.conn, session, 1, 20))
+    service.set_vote_message(bot.conn, service.slots(bot.conn, session)[0], 50)
+    channel = FakeChannel(error)
+
+    async def channel_for(session):
+        return channel
+
+    async def no_attach(session):
+        return False
+
+    monkeypatch.setattr(bot, "channel_for", channel_for)
+    monkeypatch.setattr(bot, "can_attach", no_attach)
+    return session, channel
+
+
+def run_suggest(bot, name):
+    replies = []
+
+    async def reply(message, **kwargs):
+        replies.append(message)
+
+    async def defer(**kwargs):
+        pass
+
+    interaction = SimpleNamespace(
+        guild_id=1, user=SimpleNamespace(id=8),
+        response=SimpleNamespace(defer=defer), followup=SimpleNamespace(send=reply),
+    )
+    asyncio.run(bot.tree.get_command("suggest").callback(interaction, name))
+    return replies
+
+
+def labels(view):
+    return [item.item.label for item in view.children]
+
+
+def test_open_mode_suggestion_while_playing_joins_the_open_vote(bot, monkeypatch):
+    session, channel = open_lan_while_voting(bot, monkeypatch)
+    assert "Suggested **Doom**" in run_suggest(bot, "Doom")[0]
+    card = channel.sent[0]
+    assert "vote for it in the live votes" in card["embed"].description
+    assert labels(card["view"]) == [] and not card["embed"].fields
+    message_id, vote = channel.edited[0]
+    assert message_id == 50
+    assert labels(vote["view"]) == ["Civ · 0", "Doom · 0", "Quake · 0"]
+    assert "/suggest" in vote["embed"].description
+
+
+def test_without_open_mode_suggest_is_refused_while_playing(bot, monkeypatch):
+    _, channel = open_lan_while_voting(bot, monkeypatch, open_mode=False)
+    with pytest.raises(UserError, match="suggestion phase"):
+        run_suggest(bot, "Doom")
+    assert channel.sent == [] and channel.edited == []
+
+
+def test_open_mode_suggestion_of_a_known_game_links_its_card(bot, monkeypatch):
+    session, _ = open_lan_while_voting(bot, monkeypatch)
+    service.set_game_message(bot.conn, service.find_game(bot.conn, session, "Quake").id, 11)
+    with pytest.raises(UserError, match="already in the pool: https://discord.com/channels/1/10/11"):
+        run_suggest(bot, "quake")
+
+
+def test_open_mode_suggestion_whose_card_cannot_be_posted_is_undone(bot, monkeypatch):
+    session, _ = open_lan_while_voting(bot, monkeypatch, error=RuntimeError("no connection"))
+    with pytest.raises(RuntimeError):
+        run_suggest(bot, "Doom")
+    assert service.find_game(bot.conn, session, "Doom") is None
+
+
+def test_planning_message_says_whether_suggestions_stay_open(bot):
+    session = lan_in_planning(bot, NOW)
+    closed = bot.enter_planning(session, attach=False)["content"]
+    bot.conn.execute("UPDATE sessions SET phase = 'suggest', open_mode = 1")
+    opened = bot.enter_planning(service.get_session(bot.conn, session.id), attach=False)["content"]
+    assert "are closed" in closed and "Suggestions stay open" in opened

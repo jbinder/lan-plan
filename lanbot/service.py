@@ -57,6 +57,7 @@ class Session:
     lan_end: int | None = None
     start_warned: bool = False
     ended_at: int | None = None
+    open_mode: bool = False  # suggest until the LAN ends; every suggested game goes into the pool
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Session:
@@ -73,6 +74,7 @@ class Session:
             lan_end=row["lan_end"],
             start_warned=bool(row["start_warned"]),
             ended_at=row["ended_at"],
+            open_mode=bool(row["open_mode"]),
         )
 
 
@@ -294,6 +296,18 @@ def require_phase(session: Session, *phases: Phase) -> None:
         )
 
 
+def suggestion_phases(session: Session) -> tuple[Phase, ...]:
+    """When games can be suggested: open mode keeps suggestions open until the LAN ends."""
+    if session.open_mode:
+        return (Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
+    return (Phase.SUGGEST,)
+
+
+def pool_phases(session: Session) -> tuple[Phase, ...]:
+    """When admins can change the pool: in open mode also during the LAN."""
+    return (Phase.PLANNING, Phase.PLAYING) if session.open_mode else (Phase.PLANNING,)
+
+
 # --- sessions -------------------------------------------------------------
 
 
@@ -356,6 +370,19 @@ def set_ratings_public(conn: sqlite3.Connection, session: Session, public: bool)
         "UPDATE sessions SET ratings_public = ? WHERE id = ?", (int(public), session.id)
     )
     return get_session(conn, session.id)
+
+
+def set_open_mode(conn: sqlite3.Connection, session: Session, on: bool, veto_threshold: int) -> Session:
+    """Turn open mode on or off. Turned on after suggestions closed, it also brings in the
+    suggested games that didn't make the pool. Turned off, the pool stays as it is."""
+    if session.open_mode == on:
+        return session
+    with transaction(conn):
+        conn.execute("UPDATE sessions SET open_mode = ? WHERE id = ?", (int(on), session.id))
+        session = get_session(conn, session.id)
+        if on and session.phase in pool_phases(session):
+            _fill_pool(conn, session, veto_threshold, MAX_VOTE_OPTIONS)
+    return session
 
 
 def list_sessions(conn: sqlite3.Connection, guild_id: int) -> list[Session]:
@@ -454,8 +481,12 @@ def suggest(
     name: str,
     details: Details | None = None,
 ) -> Game:
-    """Suggest a game. What isn't given is taken from earlier LANs, if they knew it."""
-    require_phase(session, Phase.SUGGEST)
+    """Suggest a game. What isn't given is taken from earlier LANs, if they knew it.
+
+    In open mode, a game suggested after the suggestion phase goes straight into the pool.
+    """
+    require_phase(session, *suggestion_phases(session))
+    in_pool = session.phase is not Phase.SUGGEST
     name = clean_name(name)
     details = clean_details(details)
     if find_game(conn, session, name) is not None:
@@ -470,8 +501,10 @@ def suggest(
         )
     if total >= MAX_GAMES_PER_LAN:
         raise UserError(f"This LAN already has {MAX_GAMES_PER_LAN} games, the most it can have.")
+    if in_pool:
+        _require_pool_room(conn, session, MAX_VOTE_OPTIONS)
     try:
-        return _insert_game(conn, session, user_id, name, details, in_pool=False)
+        return _insert_game(conn, session, user_id, name, details, in_pool=in_pool)
     except sqlite3.IntegrityError as exc:  # suggested at the same moment by someone else
         raise UserError(f"**{name}** has already been suggested.") from exc
 
@@ -638,18 +671,42 @@ def close_suggestions(
 ) -> Session:
     """Move to planning and fill the pool with the best non-vetoed games."""
     require_phase(session, Phase.SUGGEST)
-    picks = [
-        r for r in ranking(conn, session, veto_threshold)
-        if not r.vetoed and r.tally.score >= 0
-    ][:pool_size]
     with transaction(conn):
-        conn.executemany(
-            "UPDATE games SET in_pool = 1 WHERE id = ?", [(r.game.id,) for r in picks]
-        )
+        _fill_pool(conn, session, veto_threshold, pool_limit(session, pool_size))
         return _set_phase(conn, session, Phase.PLANNING)
 
 
 # --- pool -----------------------------------------------------------------
+
+# Discord allows at most 25 buttons per message, and the live vote has one per game.
+MAX_VOTE_OPTIONS = 25
+
+
+def pool_limit(session: Session, pool_size: int) -> int:
+    """The most unplayed games in the pool. Open mode takes as many as a live vote can show."""
+    return MAX_VOTE_OPTIONS if session.open_mode else pool_size
+
+
+def _require_pool_room(conn: sqlite3.Connection, session: Session, limit: int) -> None:
+    if len(candidates(conn, session)) < limit:
+        return
+    if session.open_mode:
+        raise UserError(
+            f"The pool is full: a live vote can show at most {limit} games. "
+            "There's room again once one is played or removed."
+        )
+    raise UserError(f"The pool is full ({limit} games). Remove one first.")
+
+
+def _fill_pool(conn: sqlite3.Connection, session: Session, veto_threshold: int, limit: int) -> None:
+    """Add the best suggested games that aren't vetoed, up to `limit` unplayed ones.
+    Games with a negative score only get in with open mode."""
+    room = max(0, limit - len(candidates(conn, session)))
+    picks = [
+        r for r in ranking(conn, session, veto_threshold)
+        if not r.game.in_pool and not r.vetoed and (session.open_mode or r.tally.score >= 0)
+    ][:room]
+    conn.executemany("UPDATE games SET in_pool = 1 WHERE id = ?", [(r.game.id,) for r in picks])
 
 
 def pool(conn: sqlite3.Connection, session: Session) -> list[Game]:
@@ -669,11 +726,10 @@ def pool_add(
     details: Details | None = None,
 ) -> Game:
     """Add a game to the pool. Details given here replace the game's own."""
-    require_phase(session, Phase.PLANNING)
+    require_phase(session, *pool_phases(session))
     name = clean_name(name)
     details = clean_details(details)
-    if len(pool(conn, session)) >= pool_size:
-        raise UserError(f"The pool is full ({pool_size} games). Remove one first.")
+    _require_pool_room(conn, session, pool_limit(session, pool_size))
     game = find_game(conn, session, name)
     if game is None:
         return _insert_game(conn, session, user_id, name, details, in_pool=True)
@@ -691,8 +747,11 @@ def _require_game_editor(session: Session, game: Game, user_id: int, is_admin: b
         return
     if game.suggested_by != user_id:
         raise UserError(f"Only whoever suggested **{game.name}** or an admin can change it.")
-    if session.phase is not Phase.SUGGEST:
+    if session.phase not in suggestion_phases(session):
         raise UserError("Suggestions are closed, so only admins can change games now.")
+    if session.phase is not Phase.SUGGEST and not game.in_pool:
+        # Else a vetoed game could be removed or renamed, then suggested again without its vetoes.
+        raise UserError(f"**{game.name}** isn't in the pool, so only admins can change it now.")
 
 
 def _game_of_lan(conn: sqlite3.Connection, session: Session, name: str) -> Game:
@@ -763,22 +822,41 @@ def remove_game(
     require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
     game = _game_of_lan(conn, session, name)
     _require_game_editor(session, game, user_id, is_admin)
-    with transaction(conn):
-        picked = conn.execute("SELECT 1 FROM slots WHERE game_id = ?", (game.id,)).fetchone()
-        if picked:
-            raise UserError(f"**{game.name}** has already been picked for a time box, so it stays.")
-        conn.execute("DELETE FROM votes WHERE game_id = ?", (game.id,))
-        conn.execute("DELETE FROM slot_votes WHERE game_id = ?", (game.id,))
-        conn.execute("DELETE FROM games WHERE id = ?", (game.id,))
+    if not delete_game(conn, game):
+        raise UserError(f"**{game.name}** has already been picked for a time box, so it stays.")
     return game
 
 
+def is_played(conn: sqlite3.Connection, game: Game) -> bool:
+    """Whether the game has been picked for a time box."""
+    return conn.execute("SELECT 1 FROM slots WHERE game_id = ?", (game.id,)).fetchone() is not None
+
+
+def delete_game(conn: sqlite3.Connection, game: Game) -> bool:
+    """Delete a game and its votes, unless it's been picked for a time box. No permission checks."""
+    with transaction(conn):
+        if is_played(conn, game):
+            return False
+        conn.execute("DELETE FROM votes WHERE game_id = ?", (game.id,))
+        conn.execute("DELETE FROM slot_votes WHERE game_id = ?", (game.id,))
+        conn.execute("DELETE FROM games WHERE id = ?", (game.id,))
+    return True
+
+
 def pool_remove(conn: sqlite3.Connection, session: Session, name: str) -> Game:
-    require_phase(session, Phase.PLANNING)
+    """Take a game out of the pool, with any votes it has in an open live vote."""
+    require_phase(session, *pool_phases(session))
     game = find_game(conn, session, name)
     if game is None or not game.in_pool:
         raise UserError(f"**{clean_name(name)}** is not in the pool.")
-    conn.execute("UPDATE games SET in_pool = 0 WHERE id = ?", (game.id,))
+    if is_played(conn, game):
+        raise UserError(f"**{game.name}** has already been picked for a time box, so it stays.")
+    with transaction(conn):
+        conn.execute("UPDATE games SET in_pool = 0 WHERE id = ?", (game.id,))
+        conn.execute(
+            "DELETE FROM slot_votes WHERE game_id = ? AND slot_id IN (SELECT id FROM slots WHERE resolved = 0)",
+            (game.id,),
+        )
     return game
 
 

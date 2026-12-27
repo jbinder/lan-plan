@@ -236,8 +236,12 @@ def suggestion(
     if details_line(game):
         lines.append(details_line(game))
     voters = voters or {}
-    columns = sum(len(v) for v in voters.values()) <= COLUMN_VOTERS
-    if not columns:
+    # Suggested after the suggestion phase (open mode): there's only the live vote.
+    live_only = not voting_open and tally == Tally()
+    if live_only and game.in_pool:
+        lines += ["", "🗳️ In the pool: vote for it in the live votes."]
+    columns = not live_only and sum(len(v) for v in voters.values()) <= COLUMN_VOTERS
+    if not columns and not live_only:
         lines += [""] + vote_lines(tally, voters, names)
     if vetoed:
         lines += ["", "⛔ **Vetoed:** out of the running."]
@@ -258,7 +262,7 @@ def suggestion(
     if image:
         embed.set_image(url=image)
     view = discord.ui.View(timeout=None)
-    for kind in ("up", "down", "veto"):
+    for kind in () if live_only else ("up", "down", "veto"):
         view.add_item(SuggestionVote(game.id, kind, disabled=not voting_open))
     return embed, view
 
@@ -285,16 +289,17 @@ def ranking(
 
 
 def pool(
-    session: Session, games: list[Game], scores: dict[int, Tally], size: int,
+    session: Session, games: list[Game], scores: dict[int, Tally], size: int | None,
     past_ratings: PastRatings,
     past_lengths: PastLengths | None = None,
 ) -> discord.Embed:
+    """`size`: the most games the pool holds; None in open mode, where it isn't set by the admin."""
     lines = [
         f"• {named(g)} ({scores[g.id].score:+d}){past(g, past_ratings)}{brief(g)}{past_length(g, past_lengths)}"
         for g in games
     ] or ["The pool is empty. Add games with `/pool add`."]
     return discord.Embed(
-        title=f"Game pool for {session.name} ({len(games)}/{size})",
+        title=f"Game pool for {session.name} ({len(games) if size is None else f'{len(games)}/{size}'})",
         description=clip(lines),
         colour=BLURPLE,
     )
@@ -325,6 +330,7 @@ def slot_vote(
     past_ratings: PastRatings,
     winner: Game | None = None,
     past_lengths: PastLengths | None = None,
+    open_mode: bool = False,
 ) -> tuple[discord.Embed, discord.ui.View | None]:
     closed = winner is not None or slot.resolved
     lines = [f"Time box **#{number}**: {slot_range(slot)}", ""]
@@ -339,6 +345,8 @@ def slot_vote(
         lines += ["", f"Vote closed. Playing **{esc(winner.name)}**." if winner else "Vote closed."]
     else:
         lines += ["", f"Click a game to vote. The vote closes {ts(slot.starts_at, 'R')}."]
+        if open_mode:
+            lines.append("Missing a game? Add it with `/suggest`.")
     embed = discord.Embed(
         title="🗳️ What do we play next?",
         description=clip(lines),
@@ -372,10 +380,11 @@ def now_playing(game: Game, image: str | None) -> discord.Embed | None:
     return embed
 
 
-def announcement(number: int, slot: Slot, game: Game | None, moved_by: int = 0) -> str:
+def announcement(number: int, slot: Slot, game: Game | None, moved_by: int = 0, open_mode: bool = False) -> str:
     """`moved_by`: seconds the later time boxes moved because the box was fitted to the game."""
     if game is None:
-        return f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
+        text = f"⏰ Time box **#{number}** ({slot_range(slot)}) starts, but no games are left in the pool."
+        return text + (" Suggest some for the next vote with `/suggest`." if open_mode else "")
     # The link and image follow in the now_playing card.
     text = f"🎮 Time box **#{number}** starts now: **{esc(game.name)}** until {ts(slot.ends_at, 't')}. Have fun!"
     if moved_by:
@@ -446,8 +455,10 @@ def my_votes(session: Session, mine: MyVotes, veto_limit: int) -> discord.Embed:
     voting_open = session.phase is Phase.SUGGEST
     if mine.votes:
         if not voting_open:
-            lines += ["*Suggestions are closed; these are the votes you gave.*", ""]
+            lines += ["*Voting on suggestions is closed; these are the votes you gave.*", ""]
         for kind, label in VOTE_GROUPS:
+            if kind is None and session.open_mode and not voting_open:
+                continue  # games suggested later never had this vote
             games = [g for g, vote in mine.votes if vote == kind]
             if games:
                 lines += [f"**{label}** ({len(games)})", ", ".join(card(g) for g in games), ""]
@@ -477,6 +488,7 @@ def status(
     embed.add_field(name="Pool", value=str(pool_size))
     embed.add_field(name="Time boxes", value=f"{slot_count} (default length {slot_minutes} min)")
     embed.add_field(name="Ratings", value="with names" if session.ratings_public else "anonymous")
+    embed.add_field(name="Open mode", value="on" if session.open_mode else "off")
     return embed
 
 
@@ -484,6 +496,8 @@ def outline(session: Session, vote_lead_minutes: int) -> discord.Embed:
     """When each phase runs. Times not set are switched by an admin."""
     by_hand = "until an admin moves on"
     suggestions = f"until {ts(session.suggestions_end)}" if session.suggestions_end else by_hand
+    if session.open_mode:
+        suggestions += "\nOpen mode: you can still suggest games after that, until the LAN ends."
     if session.lan_start:
         planning = f"until {ts(session.lan_start - vote_lead_minutes * 60)}"
         playing = f"{ts(session.lan_start)} – {ts(session.lan_end) if session.lan_end else 'open end'}"

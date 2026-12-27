@@ -103,11 +103,14 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         "slot_minutes": "Length of each game's time box in minutes (default 60); rebuilds the time boxes",
     }
 
+    OPEN_MODE_HELP = "Games can be suggested until the LAN ends, and all of them can be voted on (default: off)"
+
     @lan.command(name="create", description="Start a new LAN; suggestions open right away")
     @app_commands.describe(
         name="Name of the LAN, e.g. Winter LAN 2026",
         channel="Channel for suggestions, votes and ratings (default: this one)",
         ratings_public="Show who gave which rating (default: anonymous)",
+        open_mode=OPEN_MODE_HELP,
         **OUTLINE_HELP,
     )
     async def lan_create(
@@ -119,6 +122,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         slot_minutes: SlotMinutes | None = None,
         channel: discord.TextChannel | None = None,
         ratings_public: bool | None = None,
+        open_mode: bool = False,
     ) -> None:
         require_admin(interaction)
         # Read the times before creating anything, so a typo doesn't leave a half-made LAN.
@@ -141,21 +145,24 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 # Nothing refers to the LAN yet; remove it so the admin can simply retry.
                 conn.execute("DELETE FROM sessions WHERE id = ?", (session.id,))
                 raise
+        session = service.set_open_mode(conn, session, open_mode, config.veto_threshold)
         embeds = [bot.outline_embed(session)]
         if service.slots(conn, session):
             embeds.append(bot.schedule_embed(session))
         await interaction.response.send_message(
             f"🖥️ **{session.name}** is open for suggestions in <#{session.channel_id}>!\n"
             "Suggest a game with `/suggest`, then vote with 👍 / 👎 under each one. "
-            f"⛔ vetoes a game; everyone has {config.veto_limit} vetoes.",
+            f"⛔ vetoes a game; everyone has {config.veto_limit} vetoes."
+            + ("\n🔓 Open mode: you can also suggest games later, even while playing." if open_mode else ""),
             **bot.with_banner("suggest", may_attach(interaction), *embeds),
         )
         await bot.tick()
 
-    @lan.command(name="edit", description="Change the current LAN: name, times, time box length or rating visibility")
+    @lan.command(name="edit", description="Change the current LAN: name, times, time boxes, rating visibility or open mode")
     @app_commands.describe(
         name="New name of the LAN",
         ratings_public="Show who gave which rating",
+        open_mode=OPEN_MODE_HELP,
         **OUTLINE_HELP,
     )
     async def lan_edit(
@@ -166,11 +173,12 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         lan_end: str | None = None,
         slot_minutes: SlotMinutes | None = None,
         ratings_public: bool | None = None,
+        open_mode: bool | None = None,
     ) -> None:
         require_admin(interaction)
         session = session_of(interaction)
         times = parse_outline(session, suggestions_end, lan_start, lan_end)
-        if not times and not slot_minutes and ratings_public is None and name is None:
+        if not times and not slot_minutes and ratings_public is None and open_mode is None and name is None:
             raise UserError("Give at least one thing to change. `/lan status` shows the current values.")
         old_name = session.name
         if name is not None:
@@ -181,6 +189,8 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             )
         if ratings_public is not None:
             session = service.set_ratings_public(conn, session, ratings_public)
+        if open_mode is not None:
+            session = service.set_open_mode(conn, session, open_mode, config.veto_threshold)
         if name is not None:
             session = service.rename_session(conn, session, name)
         embeds = [bot.outline_embed(session)]
@@ -193,9 +203,13 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             changes.append("the outline")
         if ratings_public is not None:
             changes.append("ratings are now " + ("shown with names" if ratings_public else "anonymous"))
+        if open_mode is not None:
+            changes.append("open mode is now " + ("on: suggest games until the LAN ends" if open_mode else "off"))
         await interaction.response.send_message(
             f"✏️ Updated **{session.name}**: {', '.join(changes)}.", embeds=embeds
         )
+        if open_mode is not None:
+            await bot.refresh_open_votes(session)
         await bot.tick()
 
     @lan.command(name="plan", description="Close suggestions now and fill the game pool from the votes")
@@ -322,7 +336,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         length: Minutes | None = None,
     ) -> None:
         session = session_of(interaction)
-        service.require_phase(session, Phase.SUGGEST)
+        service.require_phase(session, *service.suggestion_phases(session))
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
         game, details = await lookup(game, link, players, length=length)
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
@@ -332,6 +346,14 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 f"**{existing.name}** has already been suggested. Vote for it here: "
                 f"{render.message_link(session, existing.message_id)}"
             )
+        if existing is not None and session.open_mode and not existing.in_pool and session.phase is not Phase.SUGGEST:
+            raise UserError(
+                f"**{existing.name}** was suggested before, but isn't in the pool, e.g. because it was vetoed. "
+                "An admin can add it with `/pool add`."
+            )
+        if existing is not None and session.open_mode and existing.message_id:
+            state = "has already been played" if service.is_played(conn, existing) else "is already in the pool"
+            raise UserError(f"**{existing.name}** {state}: {render.message_link(session, existing.message_id)}")
         new_game = service.suggest(conn, session, interaction.user.id, game, details)
         await bot.images.fetch(new_game.image_url)
         attach = await bot.can_attach(session)
@@ -339,10 +361,11 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         try:
             message = await post(session, embed=embed, view=view, files=bot.image_files(new_game, attach))
         except Exception:  # no message to vote on, so no suggestion either
-            conn.execute("DELETE FROM games WHERE id = ?", (new_game.id,))
+            service.delete_game(conn, new_game)
             raise
         service.set_game_message(conn, new_game.id, message.id)
         await interaction.followup.send(f"Suggested **{new_game.name}**: {message.jump_url}", ephemeral=True)
+        await bot.refresh_open_votes(service.get_session(conn, session.id))
 
     @suggest.autocomplete("game")
     async def suggest_autocomplete(interaction: discord.Interaction, current: str):  # noqa: ANN202
@@ -477,7 +500,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     async def pool_show(interaction: discord.Interaction) -> None:
         await interaction.response.send_message(embed=bot.pool_embed(session_of(interaction)), ephemeral=True)
 
-    @pool.command(name="add", description="Add any game to the pool, suggested or not (planning phase)")
+    @pool.command(name="add", description="Add any game to the pool, suggested or not (planning phase; open mode: any time)")
     @app_commands.describe(
         game="A suggested game, any other game, or a Steam/GOG match", link=LINK_HELP, players=PLAYERS_HELP,
         length=LENGTH_HELP,
@@ -488,7 +511,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     ) -> None:
         require_admin(interaction)
         session = session_of(interaction)
-        service.require_phase(session, Phase.PLANNING)
+        service.require_phase(session, *service.pool_phases(session))
         await interaction.response.defer(ephemeral=True)  # a store lookup can take a moment
         game, details = await lookup(game, link, players, length=length)
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
@@ -496,8 +519,9 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         await interaction.followup.send(
             f"Added **{added.name}** to the pool.", embed=bot.pool_embed(session), ephemeral=True
         )
+        await bot.refresh_open_votes(session)
 
-    @pool.command(name="remove", description="Remove a game from the pool (planning phase)")
+    @pool.command(name="remove", description="Remove a game from the pool (planning phase; open mode: also while playing)")
     @app_commands.describe(game="A game in the pool")
     async def pool_remove(interaction: discord.Interaction, game: str) -> None:
         require_admin(interaction)
@@ -506,6 +530,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         await interaction.response.send_message(
             f"Removed **{removed.name}** from the pool.", embed=bot.pool_embed(session), ephemeral=True
         )
+        await bot.refresh_open_votes(session)
 
     def choices(names: list[str], current: str) -> list[app_commands.Choice[str]]:
         needle = current.casefold()

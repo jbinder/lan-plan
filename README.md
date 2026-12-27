@@ -9,6 +9,8 @@ A self-hosted Discord bot for planning which games to play at a LAN party. Each 
 3. **🎮 Playing:** near the end of each time box, everyone rates the current game, then votes for the next one. No game is played twice.
 4. **🏁 Ended:** players rate the whole LAN, write feedback and rate games they missed.
 
+With [open mode](#open-mode), players can also suggest games while playing.
+
 The bot switches phases on time and announces each one, or admins switch by hand. Ratings and links carry over to later LANs, and each Discord server's data is kept separate.
 
 The image is about 60 MB and the bot uses around 35–50 MB of RAM.
@@ -88,7 +90,7 @@ Everything is optional. See `.env.example` for the full list.
 | `ADMIN_ROLE` | none | A role that may run admin commands, by name or (safer, since names can be copied) by role ID. Members with the **Manage Server** permission always can. |
 | `VETO_LIMIT` | `2` | Vetoes each player gets per LAN. |
 | `VETO_THRESHOLD` | `1` | How many vetoes knock a game out. |
-| `POOL_SIZE` | `20` | Most games in the pool (max 25). |
+| `POOL_SIZE` | `20` | Most games in the pool (max 25). [Open mode](#open-mode) doesn't use it. |
 | `VOTE_LEAD_MINUTES` | `30` | How many minutes before a time box ends the vote for the next one opens. The playing phase also starts this early, so the first vote is open before the LAN begins. |
 | `FEEDBACK_DAYS` | `7` | How long after the LAN ends players can still give feedback and rate games they missed. |
 | `RATING_GRACE_MINUTES` | `30` | With an outline, how long ratings stay open after the last game before the LAN ends on its own. |
@@ -118,9 +120,19 @@ This gives the following outline, and the bot posts an announcement with a banne
 - **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
 - **All times are optional.** If a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`. These commands also work before the planned time.
 - **Time boxes:** `lan_start`, `lan_end` and `slot_minutes` split the LAN into time boxes, e.g. 14:00 to 24:00 in 1-hour boxes. If the time doesn't divide evenly, the last box is shorter.
-- **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`) and changes only what you give it. New times or box lengths rebuild the time boxes until playing starts. The channel can't be changed, because the messages already posted stay where they are.
+- **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`, `open_mode`) and changes only what you give it. New times or box lengths rebuild the time boxes until playing starts. The channel can't be changed, because the messages already posted stay where they are.
 - **Status:** `/lan status` shows the outline and where the LAN stands. `/lan list` lists this server's LANs.
 - **Time formats:** `2026-12-27 14:00`, `27.12.2026 14:00` or `27.12. 14:00`. An end can also be just `17:00`, which means the next day if it's before the start, or `24:00` for midnight.
+
+### Open mode
+
+Off by default. Turn it on with `open_mode:True` in `/lan create`, or at any time with `/lan edit`. Then:
+
+- **Suggestions stay open until the LAN ends.** A game suggested during planning or playing goes straight into the pool, and into the live vote if one is open. It gets a card too, but without 👍 / 👎 / ⛔, since those close with the suggestion phase.
+- **All suggested games are in the pool,** also those with a negative score. Only vetoed games stay out; an admin can still bring one in with `/pool add`.
+- **At most 25 unplayed games:** Discord allows 25 buttons per message, so `POOL_SIZE` isn't used and the pool takes 25. If more were suggested before planning, the best 25 get in. When the pool is full, new suggestions have to wait until a game is played or removed.
+- **Changing games:** whoever suggested a game can use `/game edit` and `/game remove` until the LAN ends, as long as it's in the pool (so a vetoed game can't be removed and suggested again), and admins can use `/pool add` and `/pool remove` while playing too. A game that has been played can't be removed.
+- **Switching during a LAN:** turning it on after suggestions closed also adds the suggested games that didn't make the pool, unless they're vetoed. Turning it off closes suggestions and leaves the pool as it is.
 
 ### 1. 💡 Suggestion
 
