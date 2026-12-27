@@ -217,10 +217,12 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         require_admin(interaction)
         await interaction.response.send_message(**bot.enter_planning(session_of(interaction), may_attach(interaction)))
 
-    @lan.command(name="start", description="Start the playing phase now: live votes and ratings")
+    @lan.command(name="start", description="Start playing now; without time boxes, one is added per game and the end stays open")
     async def lan_start_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        await interaction.response.send_message(**bot.enter_playing(session_of(interaction), may_attach(interaction)))
+        await interaction.response.send_message(
+            **bot.enter_playing(session_of(interaction), may_attach(interaction), game_by_game=True)
+        )
         await bot.tick()
 
     @lan.command(name="end", description="End the LAN now and post the ratings summary")

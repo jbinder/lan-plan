@@ -318,7 +318,9 @@ def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) ->
             what = "to be voted"
         lines.append(f"**#{number}** {slot_range(slot)}: {what}")
     if not lines:
-        lines = ["No time boxes yet. Add them with `/slot add`."]
+        lines = ["No time boxes yet. Add them with `/slot add`, or let `/lan start` add one per game."]
+    elif session.game_by_game and session.phase is Phase.PLAYING:
+        lines += ["", "The next time box is added once a game is picked."]
     return discord.Embed(title=f"Schedule for {session.name}", description=clip(lines), colour=BLURPLE)
 
 

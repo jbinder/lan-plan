@@ -58,6 +58,7 @@ class Session:
     start_warned: bool = False
     ended_at: int | None = None
     open_mode: bool = False  # suggest until the LAN ends; every suggested game goes into the pool
+    game_by_game: bool = False  # started without time boxes; they're added one at a time
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Session:
@@ -75,6 +76,7 @@ class Session:
             start_warned=bool(row["start_warned"]),
             ended_at=row["ended_at"],
             open_mode=bool(row["open_mode"]),
+            game_by_game=bool(row["game_by_game"]),
         )
 
 
@@ -1160,10 +1162,63 @@ def remove_slot(conn: sqlite3.Connection, session: Session, number: int) -> Slot
 def start_playing(conn: sqlite3.Connection, session: Session) -> Session:
     require_phase(session, Phase.PLANNING)
     if not slots(conn, session):
-        raise UserError("Add at least one time box with `/slot add` first.")
+        raise UserError(
+            "There are no time boxes. Add some with `/slot add`, or go without: "
+            "`/lan start` then adds one per game."
+        )
+    _require_pool(conn, session)
+    return _set_phase(conn, session, Phase.PLAYING)
+
+
+def _require_pool(conn: sqlite3.Connection, session: Session) -> None:
     if not pool(conn, session):
         raise UserError("The game pool is empty. Add games with `/pool add` first.")
-    return _set_phase(conn, session, Phase.PLAYING)
+
+
+# How long the vote stays open when nothing is being played meanwhile.
+SHORT_VOTE_SECONDS = 5 * 60
+
+
+def start_game_by_game(
+    conn: sqlite3.Connection, session: Session, now: int, vote_seconds: int, default_minutes: int
+) -> Session:
+    """Start playing now without a schedule: only the first time box is added, after a short
+    vote; add_next_box adds the others. The end stays open unless the LAN has one."""
+    require_phase(session, Phase.PLANNING)
+    _require_pool(conn, session)
+    with transaction(conn):
+        conn.execute(
+            "UPDATE sessions SET game_by_game = 1, lan_start = ? WHERE id = ?", (now + vote_seconds, session.id)
+        )
+        session = _set_phase(conn, session, Phase.PLAYING)
+        if add_next_box(conn, session, now, vote_seconds, default_minutes) is None:
+            raise UserError("The LAN's end is already reached. Set a new one with `/lan edit lan_end:…` first.")
+    return session
+
+
+def add_next_box(
+    conn: sqlite3.Connection, session: Session, now: int, vote_seconds: int, default_minutes: int
+) -> Slot | None:
+    """Game by game: once every time box has started, add the next one right after the last.
+
+    None if there's nothing to add: another box is still to come, no game is left (it goes on
+    once there is one) or the LAN's end is reached.
+    """
+    if not session.game_by_game or session.phase is not Phase.PLAYING:
+        return None
+    all_slots = slots(conn, session)
+    if any(not s.resolved for s in all_slots) or len(all_slots) >= MAX_SLOTS or not candidates(conn, session):
+        return None
+    starts_at = max([now + vote_seconds] + [s.ends_at for s in all_slots])
+    ends_at = starts_at + default_minutes * 60
+    if session.lan_end:
+        ends_at = min(ends_at, session.lan_end)
+    if ends_at - starts_at < MIN_SLOT_MINUTES * 60:
+        return None
+    cur = conn.execute(
+        "INSERT INTO slots (session_id, starts_at, ends_at) VALUES (?, ?, ?)", (session.id, starts_at, ends_at)
+    )
+    return get_slot(conn, cur.lastrowid)
 
 
 def due_actions(all_slots: list[Slot], now: int, lead_seconds: int) -> list[Action]:

@@ -446,8 +446,22 @@ class LanBot(discord.Client):
             **self.with_banner("planning", attach, self.pool_embed(session)),
         }
 
-    def enter_playing(self, session: Session, attach: bool) -> dict:
-        session = service.start_playing(self.conn, session)
+    @property
+    def short_vote_seconds(self) -> int:
+        return min(service.SHORT_VOTE_SECONDS, self.config.vote_lead_minutes * 60)
+
+    def enter_playing(self, session: Session, attach: bool, game_by_game: bool = False) -> dict:
+        """`game_by_game`: without any time boxes, start anyway and add one per game."""
+        if game_by_game and not service.slots(self.conn, session):
+            session = service.start_game_by_game(
+                self.conn, session, int(time.time()), self.short_vote_seconds, self.default_slot_minutes(session)
+            )
+        else:
+            session = service.start_playing(self.conn, session)
+        note = ""
+        if session.game_by_game:
+            end = f"it ends {render.ts(session.lan_end)}" if session.lan_end else "an admin ends it with `/lan end`"
+            note = f"\nThere's no fixed schedule: we go game by game until {end}."
         # If the first time box starts right away, its welcome banner follows at once.
         waiting = service.slots(self.conn, session)[0].starts_at > time.time()
         return {
@@ -456,6 +470,7 @@ class LanBot(discord.Client):
                 "to rate the current game, then open the vote for the next one. "
                 "No game is played twice."
                 + ("\nYou can still add games to the votes with `/suggest`." if session.open_mode else "")
+                + note
             ),
             **self.with_banner("ready", attach and waiting, self.schedule_embed(session)),
         }
@@ -641,6 +656,9 @@ class LanBot(discord.Client):
         await channel.send(**message)
 
     async def run_session(self, session: Session, now: int) -> None:
+        service.add_next_box(
+            self.conn, session, now, self.short_vote_seconds, self.default_slot_minutes(session)
+        )
         all_slots = service.slots(self.conn, session)
         actions = service.due_actions(all_slots, now, self.config.vote_lead_minutes * 60)
         if not actions:
@@ -679,6 +697,12 @@ class LanBot(discord.Client):
                 if winner is not None:
                     await self.images.fetch(winner.image_url)
                 text = render.announcement(number, slot, winner, moved_by, session.open_mode)
+                if winner is not None and session.game_by_game and not service.candidates(self.conn, session):
+                    text += "\nThat's the last game in the pool. " + (
+                        "Add more with `/suggest` to keep going." if session.open_mode
+                        else "An admin can end the LAN with `/lan end`, or allow new suggestions with "
+                        "`/lan edit open_mode:True`."
+                    )
                 if first:
                     text = f"🎉 Welcome to **{session.name}**!\n{text}"
                 await channel.send(text, **self.start_message(winner, attach, first))

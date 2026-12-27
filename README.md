@@ -120,6 +120,7 @@ This gives the following outline, and the bot posts an announcement with a banne
 - **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
 - **All times are optional.** If a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`. These commands also work before the planned time.
 - **Time boxes:** `lan_start`, `lan_end` and `slot_minutes` split the LAN into time boxes, e.g. 14:00 to 24:00 in 1-hour boxes. If the time doesn't divide evenly, the last box is shorter.
+- **No schedule:** you can also leave the times out and go [game by game](#game-by-game).
 - **Changing things later:** `/lan edit` takes the same options as `/lan create` (name, times, `slot_minutes`, `ratings_public`, `open_mode`) and changes only what you give it. New times or box lengths rebuild the time boxes until playing starts. The channel can't be changed, because the messages already posted stay where they are.
 - **Status:** `/lan status` shows the outline and where the LAN stands. `/lan list` lists this server's LANs.
 - **Time formats:** `2026-12-27 14:00`, `27.12.2026 14:00` or `27.12. 14:00`. An end can also be just `17:00`, which means the next day if it's before the start, or `24:00` for midnight.
@@ -133,6 +134,17 @@ Off by default. Turn it on with `open_mode:True` in `/lan create`, or at any tim
 - **At most 25 unplayed games:** Discord allows 25 buttons per message, so `POOL_SIZE` isn't used and the pool takes 25. If more were suggested before planning, the best 25 get in. When the pool is full, new suggestions have to wait until a game is played or removed.
 - **Changing games:** whoever suggested a game can use `/game edit` and `/game remove` until the LAN ends, as long as it's in the pool (so a vetoed game can't be removed and suggested again), and admins can use `/pool add` and `/pool remove` while playing too. A game that has been played can't be removed.
 - **Switching during a LAN:** turning it on after suggestions closed also adds the suggested games that didn't make the pool, unless they're vetoed. Turning it off closes suggestions and leaves the pool as it is.
+
+### Game by game
+
+If there are no time boxes, `/lan start` starts the LAN right away in the planning phase:
+
+- The vote for the first game opens at once and closes after 5 minutes (or `VOTE_LEAD_MINUTES`, if that's shorter).
+- Each game's time box is added once the game before it has started. As always, it takes the winner's length, or the LAN's box length if the game has none.
+- The end stays open: the LAN runs until `/lan end`. If a `lan_end` is set, or added later with `/lan edit`, it ends then.
+- When no games are left, the bot waits. With [open mode](#open-mode), the next suggestion opens a new vote.
+
+This only happens with the command. If `lan_start` is set but there are no time boxes, the bot posts a warning at that time and waits for `/lan start`.
 
 ### 1. 💡 Suggestion
 
@@ -155,7 +167,7 @@ Off by default. Turn it on with `open_mode:True` in `/lan create`, or at any tim
   - `/slot edit number:3 end:16:30` changes one box. By default (`shift_following:true`) every later box moves by the same amount. Give `start` alone to move a box and keep its length.
   - `/slot add start:… [end]` adds a box. Without `end`, it lasts the LAN's box length.
   - `/slot remove number:…` removes a box, which leaves a break.
-- **Starting:** the playing phase starts `VOTE_LEAD_MINUTES` before the LAN, so the vote for the first game is open in time. If the pool is empty or there are no time boxes, the bot posts a warning once and waits for `/lan start`.
+- **Starting:** the playing phase starts `VOTE_LEAD_MINUTES` before the LAN, so the vote for the first game is open in time. If the pool is empty or there are no time boxes, the bot posts a warning once and waits for `/lan start`, which also works [without time boxes](#game-by-game).
 
 ### 3. 🎮 Playing
 

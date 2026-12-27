@@ -24,6 +24,8 @@ CREATE TABLE IF NOT EXISTS sessions (
     start_warned   INTEGER NOT NULL DEFAULT 0,
     -- 1: games can be suggested until the LAN ends, and all of them go into the pool.
     open_mode      INTEGER NOT NULL DEFAULT 0,
+    -- 1: started without a schedule; each game's time box is added once the one before is picked.
+    game_by_game   INTEGER NOT NULL DEFAULT 0,
     ended_at       INTEGER,
     created_at     INTEGER NOT NULL
 );
@@ -134,6 +136,7 @@ _ADDED_COLUMNS = [
     ("sessions", "start_warned", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "ended_at", "INTEGER"),
     ("sessions", "open_mode", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "game_by_game", "INTEGER NOT NULL DEFAULT 0"),
     ("games", "link", "TEXT"),
     ("games", "genres", "TEXT"),
     ("games", "modes", "TEXT"),
