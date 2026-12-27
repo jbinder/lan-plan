@@ -168,6 +168,7 @@ class Slot:
     rating_message_id: int | None
     fitted_minutes: int | None = None
     adjusted: bool = False
+    released: bool = False  # game by game: an admin started it
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -182,6 +183,7 @@ class Slot:
             rating_message_id=row["rating_message_id"],
             fitted_minutes=row["fitted_minutes"],
             adjusted=bool(row["adjusted"]),
+            released=bool(row["released"]),
         )
 
     @property
@@ -1175,29 +1177,23 @@ def _require_pool(conn: sqlite3.Connection, session: Session) -> None:
         raise UserError("The game pool is empty. Add games with `/pool add` first.")
 
 
-# How long the vote stays open when nothing is being played meanwhile.
-SHORT_VOTE_SECONDS = 5 * 60
-
-
 def start_game_by_game(
-    conn: sqlite3.Connection, session: Session, now: int, vote_seconds: int, default_minutes: int
+    conn: sqlite3.Connection, session: Session, now: int, default_minutes: int
 ) -> Session:
-    """Start playing now without a schedule: only the first time box is added, after a short
-    vote; add_next_box adds the others. The end stays open unless the LAN has one."""
+    """Start playing now without a schedule: only the first time box is added; add_next_box adds
+    the others. Each waits for start_next_game. The end stays open unless the LAN has one."""
     require_phase(session, Phase.PLANNING)
     _require_pool(conn, session)
     with transaction(conn):
-        conn.execute(
-            "UPDATE sessions SET game_by_game = 1, lan_start = ? WHERE id = ?", (now + vote_seconds, session.id)
-        )
+        conn.execute("UPDATE sessions SET game_by_game = 1, lan_start = ? WHERE id = ?", (now, session.id))
         session = _set_phase(conn, session, Phase.PLAYING)
-        if add_next_box(conn, session, now, vote_seconds, default_minutes) is None:
+        if add_next_box(conn, session, now, default_minutes) is None:
             raise UserError("The LAN's end is already reached. Set a new one with `/lan edit lan_end:…` first.")
     return session
 
 
 def add_next_box(
-    conn: sqlite3.Connection, session: Session, now: int, vote_seconds: int, default_minutes: int
+    conn: sqlite3.Connection, session: Session, now: int, default_minutes: int
 ) -> Slot | None:
     """Game by game: once every time box has started, add the next one right after the last.
 
@@ -1209,7 +1205,7 @@ def add_next_box(
     all_slots = slots(conn, session)
     if any(not s.resolved for s in all_slots) or len(all_slots) >= MAX_SLOTS or not candidates(conn, session):
         return None
-    starts_at = max([now + vote_seconds] + [s.ends_at for s in all_slots])
+    starts_at = max([now] + [s.ends_at for s in all_slots])
     ends_at = starts_at + default_minutes * 60
     if session.lan_end:
         ends_at = min(ends_at, session.lan_end)
@@ -1221,7 +1217,70 @@ def add_next_box(
     return get_slot(conn, cur.lastrowid)
 
 
-def due_actions(all_slots: list[Slot], now: int, lead_seconds: int) -> list[Action]:
+def _require_game_by_game(session: Session) -> None:
+    require_phase(session, Phase.PLAYING)
+    if not session.game_by_game:
+        raise UserError("This LAN follows its schedule, so games start on time. Change it with `/slot edit`.")
+
+
+def start_next_game(conn: sqlite3.Connection, session: Session, now: int, default_minutes: int) -> Slot:
+    """Game by game: close the open vote and start its game now. The scheduler then picks the
+    winner. A game still running ends now."""
+    _require_game_by_game(session)
+    with transaction(conn):
+        all_slots = slots(conn, session)
+        slot = next((s for s in all_slots if s.vote_open and not s.released), None)
+        if slot is None:
+            raise UserError(
+                "No vote is open, so there's no game to start. "
+                "`/slot next` finishes the running game and opens the next vote."
+            )
+        ends_at = now + default_minutes * 60
+        if session.lan_end and session.lan_end - now >= MIN_SLOT_MINUTES * 60:
+            ends_at = min(ends_at, session.lan_end)
+        conn.execute(
+            "UPDATE slots SET ends_at = ?, adjusted = 1 WHERE session_id = ? AND resolved = 1 AND ends_at > ?",
+            (now, session.id, now),
+        )
+        for later in all_slots:  # boxes an admin added by hand
+            if later.starts_at > slot.starts_at:
+                delta = max(0, ends_at - slot.ends_at)
+                conn.execute(
+                    "UPDATE slots SET starts_at = ?, ends_at = ? WHERE id = ?",
+                    (later.starts_at + delta, later.ends_at + delta, later.id),
+                )
+        conn.execute(
+            "UPDATE slots SET starts_at = ?, ends_at = ?, released = 1 WHERE id = ?", (now, ends_at, slot.id)
+        )
+    return get_slot(conn, slot.id)
+
+
+def reopen_vote(conn: sqlite3.Connection, session: Session, now: int) -> Game:
+    """Game by game: undo the start of the running game, so its box gets a new vote.
+    Returns the game, which can be picked again. Only before its rating is posted."""
+    _require_game_by_game(session)
+    with transaction(conn):
+        all_slots = slots(conn, session)
+        started = [s for s in all_slots if s.resolved]
+        running = started[-1] if started else None
+        if running is None or running.game_id is None or now >= running.ends_at:
+            raise UserError("No game is running right now.")
+        upcoming = [s for s in all_slots if not s.resolved]
+        if running.rating_message_id is not None or any(s.vote_message_id is not None for s in upcoming):
+            raise UserError("The rating or the next vote is already posted, so this game stays.")
+        game = get_game(conn, running.game_id)
+        # No vote was open for the boxes after it; add_next_box adds the next one again.
+        conn.executemany("DELETE FROM slots WHERE id = ?", [(s.id,) for s in upcoming])
+        conn.execute("DELETE FROM slot_votes WHERE slot_id = ?", (running.id,))
+        conn.execute(
+            "UPDATE slots SET resolved = 0, released = 0, game_id = NULL, vote_message_id = NULL,"
+            " fitted_minutes = NULL, adjusted = 0 WHERE id = ?",
+            (running.id,),
+        )
+    return game
+
+
+def due_actions(all_slots: list[Slot], now: int, lead_seconds: int, by_hand: bool = False) -> list[Action]:
     """What the scheduler should do now, in order. Pure function.
 
     - A slot whose start has passed gets its game picked ("resolve").
@@ -1229,6 +1288,7 @@ def due_actions(all_slots: list[Slot], now: int, lead_seconds: int) -> list[Acti
       remaining time is under the lead time (the first slot opens right away).
     - A slot with a game gets its rating message ("rate") when the vote for
       the next slot is due, just before that vote opens: rate first, then vote.
+    - `by_hand` (game by game): a slot also waits until an admin has started it.
     """
     actions: list[Action] = []
     previous: Slot | None = None
@@ -1236,7 +1296,7 @@ def due_actions(all_slots: list[Slot], now: int, lead_seconds: int) -> list[Acti
     for slot in sorted(all_slots, key=lambda s: s.starts_at):
         resolved = slot.resolved
         if not resolved and previous_resolved:
-            if now >= slot.starts_at:
+            if now >= slot.starts_at and (slot.released or not by_hand):
                 actions.append(Action("resolve", slot))
                 resolved = True
             elif slot.vote_message_id is None:

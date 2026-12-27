@@ -370,6 +370,7 @@ class LanBot(discord.Client):
             service.past_ratings(self.conn, session),
             past_lengths=service.past_lengths(self.conn, session),
             open_mode=session.open_mode,
+            by_hand=session.game_by_game,
         )
 
     def render_rating(self, session: Session, slot: Slot):  # noqa: ANN201
@@ -446,24 +447,23 @@ class LanBot(discord.Client):
             **self.with_banner("planning", attach, self.pool_embed(session)),
         }
 
-    @property
-    def short_vote_seconds(self) -> int:
-        return min(service.SHORT_VOTE_SECONDS, self.config.vote_lead_minutes * 60)
-
     def enter_playing(self, session: Session, attach: bool, game_by_game: bool = False) -> dict:
         """`game_by_game`: without any time boxes, start anyway and add one per game."""
         if game_by_game and not service.slots(self.conn, session):
             session = service.start_game_by_game(
-                self.conn, session, int(time.time()), self.short_vote_seconds, self.default_slot_minutes(session)
+                self.conn, session, int(time.time()), self.default_slot_minutes(session)
             )
         else:
             session = service.start_playing(self.conn, session)
         note = ""
         if session.game_by_game:
             end = f"it ends {render.ts(session.lan_end)}" if session.lan_end else "an admin ends it with `/lan end`"
-            note = f"\nThere's no fixed schedule: we go game by game until {end}."
+            note = (
+                f"\nThere's no fixed schedule: we go game by game until {end}. "
+                "The vote is open now; once everyone has voted, an admin starts the game with `/slot start`."
+            )
         # If the first time box starts right away, its welcome banner follows at once.
-        waiting = service.slots(self.conn, session)[0].starts_at > time.time()
+        waiting = session.game_by_game or service.slots(self.conn, session)[0].starts_at > time.time()
         return {
             "content": (
                 f"🚀 **{session.name}** is starting! Near the end of each time box I'll ask you "
@@ -656,11 +656,11 @@ class LanBot(discord.Client):
         await channel.send(**message)
 
     async def run_session(self, session: Session, now: int) -> None:
-        service.add_next_box(
-            self.conn, session, now, self.short_vote_seconds, self.default_slot_minutes(session)
-        )
+        service.add_next_box(self.conn, session, now, self.default_slot_minutes(session))
         all_slots = service.slots(self.conn, session)
-        actions = service.due_actions(all_slots, now, self.config.vote_lead_minutes * 60)
+        actions = service.due_actions(
+            all_slots, now, self.config.vote_lead_minutes * 60, by_hand=session.game_by_game
+        )
         if not actions:
             return
         channel = await self.channel_for(session)
@@ -686,7 +686,8 @@ class LanBot(discord.Client):
                 )
                 old_end = slot.ends_at
                 slot = service.get_slot(self.conn, slot.id)
-                moved_by = slot.ends_at - old_end  # the box was fitted to the game's length
+                # The box was fitted to the game's length. Game by game, no later boxes move.
+                moved_by = 0 if session.game_by_game else slot.ends_at - old_end
                 if slot.vote_message_id:
                     embed, view = render.slot_vote(
                         number, slot, options, counts, service.past_ratings(self.conn, session), winner, lengths
@@ -712,7 +713,7 @@ class LanBot(discord.Client):
                 options = service.candidates(self.conn, session)
                 embed, view = render.slot_vote(
                     number, slot, options, {}, service.past_ratings(self.conn, session), past_lengths=lengths,
-                    open_mode=session.open_mode,
+                    open_mode=session.open_mode, by_hand=session.game_by_game,
                 )
                 kwargs = {"embed": embed} if view is None else {"embed": embed, "view": view}
                 message = await channel.send(**kwargs)

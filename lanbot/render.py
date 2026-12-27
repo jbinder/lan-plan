@@ -316,7 +316,8 @@ def schedule(session: Session, all_slots: list[Slot], games: dict[int, Game]) ->
             what = "vote open"
         else:
             what = "to be voted"
-        lines.append(f"**#{number}** {slot_range(slot)}: {what}")
+        by_hand = session.game_by_game and session.phase is Phase.PLAYING and not slot.resolved
+        lines.append(f"**#{number}** {'starts with `/slot start`' if by_hand else slot_range(slot)}: {what}")
     if not lines:
         lines = ["No time boxes yet. Add them with `/slot add`, or let `/lan start` add one per game."]
     elif session.game_by_game and session.phase is Phase.PLAYING:
@@ -333,9 +334,12 @@ def slot_vote(
     winner: Game | None = None,
     past_lengths: PastLengths | None = None,
     open_mode: bool = False,
+    by_hand: bool = False,
 ) -> tuple[discord.Embed, discord.ui.View | None]:
+    """`by_hand`: game by game, where an admin starts the game and so closes the vote."""
     closed = winner is not None or slot.resolved
-    lines = [f"Time box **#{number}**: {slot_range(slot)}", ""]
+    waiting = by_hand and not closed
+    lines = [f"Time box **#{number}**" + ("" if waiting else f": {slot_range(slot)}"), ""]
     if not options:
         lines.append("No games left in the pool.")
     for g in sorted(options, key=lambda g: (-counts.get(g.id, 0), g.name.casefold())):
@@ -346,7 +350,11 @@ def slot_vote(
     if closed:
         lines += ["", f"Vote closed. Playing **{esc(winner.name)}**." if winner else "Vote closed."]
     else:
-        lines += ["", f"Click a game to vote. The vote closes {ts(slot.starts_at, 'R')}."]
+        if waiting:
+            closes = f"when an admin starts the game with `/slot start`. Votes so far: **{sum(counts.values())}**"
+        else:
+            closes = ts(slot.starts_at, "R")
+        lines += ["", f"Click a game to vote. The vote closes {closes}."]
         if open_mode:
             lines.append("Missing a game? Add it with `/suggest`.")
     embed = discord.Embed(

@@ -114,7 +114,7 @@ This gives the following outline, and the bot posts an announcement with a banne
 |---|---|---|---|
 | 💡 Suggestion | from `/lan create` until `suggestions_end` | `/game edit`, `/game remove` | `/suggest`, vote with the buttons, `/ranking`, `/myvotes` |
 | 📋 Planning | until `VOTE_LEAD_MINUTES` before `lan_start` | `/pool add`, `/pool remove`, `/slot …` | `/pool show`, `/slot list` |
-| 🎮 Playing | `lan_start` to `lan_end`, in time boxes fitted to each game's length | `/slot edit` when a game runs long, `/slot next` to finish one early | vote for the next game, rate each game, `/ratings`, `/myvotes` |
+| 🎮 Playing | `lan_start` to `lan_end`, in time boxes fitted to each game's length | `/slot edit` when a game runs long, `/slot next` to finish one early, `/slot start` and `/slot revote` when going [game by game](#game-by-game) | vote for the next game, rate each game, `/ratings`, `/myvotes` |
 | 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` | rate the LAN, write feedback, rate missed games |
 
 - **Only one LAN at a time per server.** `/suggest` and the other commands only work once a LAN exists.
@@ -139,8 +139,10 @@ Off by default. Turn it on with `open_mode:True` in `/lan create`, or at any tim
 
 If there are no time boxes, `/lan start` starts the LAN right away in the planning phase:
 
-- The vote for the first game opens at once and closes after 5 minutes (or `VOTE_LEAD_MINUTES`, if that's shorter).
-- Each game's time box is added once the game before it has started. As always, it takes the winner's length, or the LAN's box length if the game has none.
+- The vote for the first game opens at once and stays open, so everyone can vote. The vote message shows how many have.
+- An admin starts the winning game with `/slot start`. Its time box takes the game's length, or the LAN's box length if it has none.
+- `VOTE_LEAD_MINUTES` before the box ends, or right away with `/slot next`, the rating and the next vote are posted. The next game again waits for `/slot start`, which also ends a game that's still running.
+- Started too early? `/slot revote` undoes the start and opens a new vote. The game can be picked again. This works until its rating is posted.
 - The end stays open: the LAN runs until `/lan end`. If a `lan_end` is set, or added later with `/lan edit`, it ends then.
 - When no games are left, the bot waits. With [open mode](#open-mode), the next suggestion opens a new vote.
 

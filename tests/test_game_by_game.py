@@ -31,7 +31,19 @@ def planned(bot, *games, open_mode=False, lan_end=None):
 
 
 def start(bot, session, now=NOW):
-    return service.start_game_by_game(bot.conn, session, now, 5 * MIN, 60)
+    return service.start_game_by_game(bot.conn, session, now, 60)
+
+
+def go(bot, session, minutes):
+    """`/slot start` and the scheduler round after it."""
+    session = service.get_session(bot.conn, session.id)
+    service.start_next_game(bot.conn, session, NOW + minutes * MIN, 60)
+    run(bot, session, minutes)
+
+
+def vote(bot, session, name, user=7):
+    slot = next(s for s in service.slots(bot.conn, session) if s.vote_open)
+    service.cast_slot_vote(bot.conn, slot.id, user, service.find_game(bot.conn, session, name).id)
 
 
 def boxes(bot, session):
@@ -69,50 +81,133 @@ def run(bot, session, minutes):
     asyncio.run(bot.run_session(session, NOW + minutes * MIN))
 
 
-def test_boxes_follow_each_game_with_an_open_end(bot, sent):
+def test_the_vote_stays_open_until_an_admin_starts_the_game(bot, sent):
     session = start(bot, planned(bot, ("Civ", 90), ("Quake", None)))
     assert session.phase is Phase.PLAYING and session.lan_end is None
-    assert boxes(bot, session) == [(5, 65)]
     run(bot, session, 0)
+    vote(bot, session, "Civ")
+    run(bot, session, 300)
     assert sent == ["🗳️ What do we play next?"]
-    civ = service.find_game(bot.conn, session, "Civ")
-    service.cast_slot_vote(bot.conn, service.slots(bot.conn, session)[0].id, 7, civ.id)
-    run(bot, session, 5)
-    assert "**Civ**" in sent[-1]
+    embed, _ = bot.render_open_vote(session, service.slots(bot.conn, session)[0])
+    assert "Votes so far: **1**" in embed.description and "/slot start" in embed.description
+    go(bot, session, 301)
+    assert "**Civ**" in sent[-1] and "later time boxes" not in sent[-1]
+    assert boxes(bot, session) == [(301, 391)]  # from the actual start, with Civ's length
+
+
+def test_games_follow_each_other_with_an_open_end(bot, sent):
+    session = start(bot, planned(bot, ("Civ", 90), ("Quake", None)))
+    run(bot, session, 0)
+    vote(bot, session, "Civ")
+    go(bot, session, 5)
     run(bot, session, 6)
-    assert boxes(bot, session) == [(5, 95), (95, 155)]  # Civ's own length, then one more box
+    with pytest.raises(UserError, match="No vote is open"):
+        go(bot, session, 7)
     run(bot, session, 65)
     assert sent[-2:] == ["⭐ Rate Civ", "🗳️ What do we play next?"]
-    run(bot, session, 95)
+    run(bot, session, 120)
+    assert len(sent) == 4  # over time: still waiting
+    go(bot, session, 130)
     assert "**Quake**" in sent[-1] and "last game in the pool" in sent[-1]
+    assert boxes(bot, session) == [(5, 95), (130, 190)]
     run(bot, session, 500)
     assert len(boxes(bot, session)) == 2  # no games left: nothing more is added
 
 
+def test_starting_the_next_game_ends_the_running_one(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
+    run(bot, session, 0)
+    go(bot, session, 5)
+    run(bot, session, 40)  # rating and next vote are posted
+    go(bot, session, 45)
+    assert boxes(bot, session) == [(5, 45), (45, 105)]
+
+
+def test_finishing_early_opens_the_next_vote(bot, sent):
+    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
+    run(bot, session, 0)
+    go(bot, session, 5)
+    run(bot, session, 6)
+    service.finish_current(bot.conn, session, NOW + 20 * MIN, 30 * MIN, 60)
+    run(bot, session, 20)
+    assert sent[-1] == "🗳️ What do we play next?"
+    go(bot, session, 22)
+    assert boxes(bot, session) == [(5, 22), (22, 82)]
+
+
+def test_revote_undoes_a_start(bot, sent):
+    session = start(bot, planned(bot, ("Civ", 90), ("Quake", None)))
+    run(bot, session, 0)
+    vote(bot, session, "Civ")
+    go(bot, session, 5)
+    run(bot, session, 6)
+    assert service.reopen_vote(bot.conn, session, NOW + 8 * MIN).name == "Civ"
+    run(bot, session, 8)
+    assert sent[-1] == "🗳️ What do we play next?"
+    slot = service.slots(bot.conn, session)[0]
+    assert service.slot_vote_counts(bot.conn, slot) == {}
+    assert [g.name for g in service.candidates(bot.conn, session)] == ["Civ", "Quake"]
+    vote(bot, session, "Quake")
+    go(bot, session, 12)
+    assert "**Quake**" in sent[-1]
+    assert boxes(bot, session) == [(12, 72)]
+
+
+def test_revote_is_refused_once_the_rating_is_posted_or_nothing_runs(bot, sent):
+    session = start(bot, planned(bot, ("Civ", None), ("Quake", None)))
+    run(bot, session, 0)
+    with pytest.raises(UserError, match="No game is running"):
+        service.reopen_vote(bot.conn, session, NOW)
+    go(bot, session, 5)
+    run(bot, session, 40)
+    with pytest.raises(UserError, match="already posted"):
+        service.reopen_vote(bot.conn, session, NOW + 41 * MIN)
+
+
+def test_a_lan_started_before_the_update_can_revote(bot, sent):
+    """Its first box started on a timer, so it was never released by hand."""
+    session = start(bot, planned(bot, ("Civ", 90), ("Quake", None)))
+    run(bot, session, 0)
+    go(bot, session, 5)
+    run(bot, session, 6)
+    bot.conn.execute("UPDATE slots SET released = 0")
+    run(bot, session, 7)
+    assert len(sent) == 2  # the running game isn't started again
+    service.reopen_vote(bot.conn, session, NOW + 8 * MIN)
+    run(bot, session, 8)
+    go(bot, session, 12)
+    assert boxes(bot, session)[0][0] == 12
+
+
 def test_goes_on_when_a_game_is_suggested_after_the_pool_ran_out(bot, sent):
     session = start(bot, planned(bot, ("Quake", None), open_mode=True))
-    for minutes in (0, 5, 200):
-        run(bot, session, minutes)
+    run(bot, session, 0)
+    go(bot, session, 5)
+    run(bot, session, 200)
     assert boxes(bot, session) == [(5, 65)]
     service.suggest(bot.conn, session, 8, "Doom")
     run(bot, session, 201)
-    assert boxes(bot, session) == [(5, 65), (206, 266)]
     assert sent[-1] == "🗳️ What do we play next?"
-
-
-def test_finishing_early_pulls_the_next_box_forward(bot, sent):
-    session = start(bot, planned(bot, ("Quake", None), ("Civ", None)))
-    for minutes in (0, 5, 6):
-        run(bot, session, minutes)
-    service.finish_current(bot.conn, session, NOW + 20 * MIN, 10 * MIN, 60)
-    assert boxes(bot, session) == [(5, 30), (30, 90)]
 
 
 def test_a_given_end_is_kept(bot, sent):
     session = start(bot, planned(bot, ("A", None), ("B", None), ("C", None), lan_end=NOW + 90 * MIN))
-    for minutes in (0, 5, 6, 65, 66):
-        run(bot, session, minutes)
+    run(bot, session, 0)
+    go(bot, session, 5)
+    run(bot, session, 40)
+    go(bot, session, 65)
+    run(bot, session, 66)
     assert boxes(bot, session) == [(5, 65), (65, 90)]
+
+
+def test_scheduled_lans_start_games_on_time_only(bot, sent):
+    session = planned(bot, ("Quake", None))
+    service.add_slot(bot.conn, session, NOW, NOW + 60 * MIN, NOW)
+    session = service.start_playing(bot.conn, session)
+    for change in (lambda: service.start_next_game(bot.conn, session, NOW, 60),
+                   lambda: service.reopen_vote(bot.conn, session, NOW)):
+        with pytest.raises(UserError, match="follows its schedule"):
+            change()
 
 
 def test_a_failed_start_changes_nothing(bot):
@@ -155,7 +250,13 @@ def test_lan_start_command_starts_without_time_boxes(bot, sent, monkeypatch):
     asyncio.run(bot.tree.get_command("lan").get_command("start").callback(interaction))
     assert "game by game until an admin ends it" in replies[0]
     assert sent == ["🗳️ What do we play next?"]
-    assert boxes(bot, session) == [(5, 65)]
+    assert boxes(bot, session) == [(0, 60)]
+    slot_group = bot.tree.get_command("slot")
+    interaction.response.send_message = lambda *args, **kwargs: asyncio.sleep(0)
+    asyncio.run(slot_group.get_command("start").callback(interaction))
+    assert "**Quake**" in sent[-1]
+    asyncio.run(slot_group.get_command("revote").callback(interaction))
+    assert sent[-1] == "🗳️ What do we play next?"
 
 
 def test_scheduled_start_without_boxes_still_waits_for_the_command(bot):

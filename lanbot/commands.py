@@ -616,10 +616,30 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
             conn, session, int(time.time()), lead * 60, bot.default_slot_minutes(session)
         )
         await interaction.response.send_message(
-            f"⏭️ The current game ends {render.ts(finished.ends_at, 'R')}; the next one starts then. "
-            "Rating and vote come now.",
+            f"⏭️ The current game ends {render.ts(finished.ends_at, 'R')}; the next one starts "
+            + ("when you use `/slot start`. " if session.game_by_game else "then. ")
+            + "Rating and vote come now.",
             embed=bot.schedule_embed(session),
             ephemeral=True,
+        )
+        await bot.tick()
+
+    @slot.command(name="start", description="Game by game: close the vote and start the winning game now")
+    async def slot_start(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        service.start_next_game(conn, session, int(time.time()), bot.default_slot_minutes(session))
+        await interaction.response.send_message("▶️ Vote closed, the game starts now.", ephemeral=True)
+        await bot.tick()
+
+    @slot.command(name="revote", description="Game by game: undo the start of the running game and vote again")
+    async def slot_revote(interaction: discord.Interaction) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        game = service.reopen_vote(conn, session, int(time.time()))
+        await interaction.response.send_message(
+            f"🔁 **{render.esc(game.name)}** doesn't start yet: we vote again. Everyone, please vote below; "
+            "an admin then starts the game with `/slot start`."
         )
         await bot.tick()
 

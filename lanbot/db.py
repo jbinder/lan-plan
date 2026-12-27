@@ -70,7 +70,9 @@ CREATE TABLE IF NOT EXISTS slots (
     -- The game length the box was fitted to when its game was picked.
     fitted_minutes    INTEGER,
     -- 1 once the box's end was changed while its game ran (/slot edit, /slot next).
-    adjusted          INTEGER NOT NULL DEFAULT 0
+    adjusted          INTEGER NOT NULL DEFAULT 0,
+    -- Game by game: 1 once an admin started the box's game with /slot start.
+    released          INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS slot_votes (
@@ -146,6 +148,7 @@ _ADDED_COLUMNS = [
     ("games", "play_minutes", "INTEGER"),
     ("slots", "fitted_minutes", "INTEGER"),
     ("slots", "adjusted", "INTEGER NOT NULL DEFAULT 0"),
+    ("slots", "released", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
