@@ -433,7 +433,7 @@ def rating(
     notes: Sequence[tuple[int, str]] = (),
 ) -> tuple[discord.Embed, discord.ui.View]:
     lines = [
-        f"Time box **#{number}** ends {ts(slot.ends_at, 'R')}. How was it?",
+        f"Time box **#{number}** {'ended' if slot.stopped else 'ends'} {ts(slot.ends_at, 'R')}. How was it?",
         "",
         f"{stars(summary.average)} from {summary.count} "
         f"player{'s' if summary.count != 1 else ''}",

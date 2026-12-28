@@ -1,4 +1,5 @@
 import asyncio
+from datetime import datetime
 from types import SimpleNamespace
 
 import pytest
@@ -346,3 +347,96 @@ def test_the_start_command_takes_a_game(bot, sent, monkeypatch):
     asyncio.run(bot.tree.get_command("slot").get_command("start").callback(interaction, "Civ"))
     assert replies == ["▶️ **Civ** starts now."]
     assert any("**Civ**" in text for text in sent)
+
+
+def stop(bot, session, minutes, **kwargs):
+    """`/slot stop` and the scheduler round after it."""
+    session = service.get_session(bot.conn, session.id)
+    slot = service.stop_game(bot.conn, session, NOW + minutes * MIN, **kwargs)
+    run(bot, session, minutes)
+    return slot
+
+
+def test_stopping_a_game_that_ran_long_saves_the_real_time(bot, sent):
+    session = start(bot, planned(bot, ("Quake", 60), ("Civ", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Quake")
+    run(bot, session, 40)  # rating and next vote
+    vote(bot, session, "Civ")
+    before = len(sent)
+    stop(bot, session, 100)
+    assert boxes(bot, session) == [(5, 100), (100, 160)]
+    assert len(sent) == before  # both were already posted, and the vote goes on
+    go(bot, session, 110)
+    assert "**Civ**" in sent[-1]
+    assert boxes(bot, session) == [(5, 100), (110, 170)]  # the break doesn't count
+    service.end_session(bot.conn, session, NOW + 200 * MIN)
+    later = service.create_session(bot.conn, 1, 10, "Later", False, NOW + 300 * MIN)
+    assert service.past_lengths(bot.conn, later)["quake"].minutes == 95
+
+
+def test_stopping_early_brings_the_rating_and_the_vote(bot, sent):
+    session = start(bot, planned(bot, ("Quake", 60), ("Civ", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Quake")
+    run(bot, session, 6)
+    stop(bot, session, 15)
+    assert sent[-2:] == ["⭐ Rate Quake", "🗳️ What do we play next?"]
+    assert boxes(bot, session) == [(5, 15), (15, 75)]
+
+
+def test_a_forgotten_stop_can_be_entered_later(bot, sent):
+    session = start(bot, planned(bot, ("Quake", 60), ("Civ", None)))
+    run(bot, session, 0)
+    pick(bot, session, 5, "Quake")
+    run(bot, session, 40)
+    pick(bot, session, 120, "Civ")
+    with pytest.raises(UserError, match="Another game has started"):
+        stop(bot, session, 125, number=1)
+    with pytest.raises(UserError, match="already started by then"):
+        stop(bot, session, 125, number=1, ended_at=NOW + 121 * MIN)
+    stop(bot, session, 125, number=1, ended_at=NOW + 110 * MIN)
+    assert boxes(bot, session)[:2] == [(5, 110), (120, 180)]
+
+
+def test_stopping_twice_needs_a_time(bot, sent):
+    session = start(bot, planned(bot, ("Quake", 60), ("Civ", None)))
+    run(bot, session, 0)
+    with pytest.raises(UserError, match="No game was started"):
+        stop(bot, session, 1)
+    pick(bot, session, 5, "Quake")
+    stop(bot, session, 90)
+    with pytest.raises(UserError, match="already stopped"):
+        stop(bot, session, 95)
+    with pytest.raises(UserError, match="future"):
+        stop(bot, session, 95, ended_at=NOW + 96 * MIN)
+    with pytest.raises(UserError, match="after it starts"):
+        stop(bot, session, 95, ended_at=NOW + 5 * MIN)
+    with pytest.raises(UserError, match="No game is running"):
+        service.cancel_game(bot.conn, service.get_session(bot.conn, session.id), 7, NOW + 95 * MIN, 0, 60)
+    stop(bot, session, 95, ended_at=NOW + 80 * MIN)
+    assert boxes(bot, session) == [(5, 80), (80, 140)]
+
+
+def test_the_stop_command_takes_a_time_of_day(bot, sent, monkeypatch):
+    register(bot)
+    monkeypatch.setattr("lanbot.commands.discord.Member", SimpleNamespace)
+    session = start(bot, planned(bot, ("Quake", 60), ("Civ", None)))
+    run(bot, session, 0)
+    pick(bot, session, 0, "Quake")
+    run(bot, session, 40)
+    monkeypatch.setattr("time.time", lambda: NOW + 120 * MIN)
+    replies = []
+
+    async def reply(text, **kwargs):
+        replies.append(text)
+
+    admin = SimpleNamespace(id=7, roles=[], guild_permissions=SimpleNamespace(manage_guild=True))
+    interaction = SimpleNamespace(
+        guild_id=1, user=admin, permissions=admin.guild_permissions, response=SimpleNamespace(send_message=reply)
+    )
+    command = bot.tree.get_command("slot").get_command("stop")
+    ended = datetime.fromtimestamp(NOW + 90 * MIN, bot.config.timezone).strftime("%H:%M")
+    asyncio.run(command.callback(interaction, ended))
+    assert replies == [f"⏹️ **Quake** ended <t:{NOW + 90 * MIN}:t>: played 1 h 30 min."]
+    assert boxes(bot, session)[0] == (0, 90)

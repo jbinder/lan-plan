@@ -171,6 +171,7 @@ class Slot:
     released: bool = False  # game by game: an admin started it
     cancelled_at: int | None = None
     chosen_game_id: int | None = None  # picked by an admin, instead of the vote's winner
+    stopped: bool = False  # an admin said when it really ended
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -188,6 +189,7 @@ class Slot:
             released=bool(row["released"]),
             cancelled_at=row["cancelled_at"],
             chosen_game_id=row["chosen_game_id"],
+            stopped=bool(row["stopped"]),
         )
 
     @property
@@ -1184,7 +1186,7 @@ def cancel_game(
         started = [s for s in slots(conn, session) if s.resolved]
         running = started[-1] if started else None
         if (
-            running is None or running.game_id is None or running.cancelled_at is not None
+            running is None or running.game_id is None or running.cancelled_at is not None or running.stopped
             or (now >= running.ends_at and not session.game_by_game)
         ):
             raise UserError("No game is running right now. To remove a time box that hasn't started, use `/slot remove`.")
@@ -1360,6 +1362,47 @@ def start_next_game(
             "UPDATE slots SET starts_at = ?, ends_at = ?, released = 1, chosen_game_id = ? WHERE id = ?",
             (now, ends_at, chosen.id if chosen else None, slot.id),
         )
+    return get_slot(conn, slot.id)
+
+
+def stop_game(
+    conn: sqlite3.Connection, session: Session, now: int, number: int | None = None, ended_at: int | None = None
+) -> Slot:
+    """Game by game: save when a game really ended, before or after its time box did. That's the
+    time later LANs learn. The rating and the next vote come right away if they aren't there yet.
+
+    Takes the game started last, or the one in time box `number`. Without `ended_at` it ends now.
+    """
+    _require_game_by_game(session)
+    with transaction(conn):
+        all_slots = slots(conn, session)
+        started = [s for s in all_slots if s.resolved]
+        slot = _slot_by_number(all_slots, number) if number else (started[-1] if started else None)
+        if slot is None or not slot.resolved or slot.game_id is None:
+            raise UserError("No game was started there yet." if number else "No game was started yet.")
+        if slot.cancelled_at is not None:
+            raise UserError("This game was cancelled, so it has no play time.")
+        following = next((s for s in started if s.starts_at > slot.starts_at), None)
+        if ended_at is None:
+            if following is not None:
+                raise UserError("Another game has started since. Say when this one ended with `ended`, e.g. 22:15.")
+            if slot.stopped:
+                raise UserError("This game was already stopped. To correct the time, give `ended`, e.g. 22:15.")
+            ended_at = now
+        if ended_at <= slot.starts_at:
+            raise UserError("A game must end after it starts.")
+        if ended_at > now:
+            raise UserError("That's in the future. To make a game's time box longer, use `/slot edit`.")
+        if following is not None and ended_at > following.starts_at:
+            raise UserError("The next game had already started by then.")
+        if following is None:  # boxes still waiting keep their distance to this one
+            delta = ended_at - slot.ends_at
+            conn.execute(
+                "UPDATE slots SET starts_at = starts_at + ?, ends_at = ends_at + ?"
+                " WHERE session_id = ? AND resolved = 0 AND starts_at > ?",
+                (delta, delta, session.id, slot.starts_at),
+            )
+        conn.execute("UPDATE slots SET ends_at = ?, adjusted = 1, stopped = 1 WHERE id = ?", (ended_at, slot.id))
     return get_slot(conn, slot.id)
 
 

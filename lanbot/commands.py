@@ -637,6 +637,37 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         )
         await bot.tick()
 
+    @slot.command(name="stop", description="Game by game: the game is over now, so save how long it really took")
+    @app_commands.describe(
+        ended="When it ended, e.g. 22:15, if that was earlier (default: now)",
+        number="The number shown in /slot list (default: the game started last)",
+    )
+    async def slot_stop(
+        interaction: discord.Interaction,
+        ended: str | None = None,
+        number: app_commands.Range[int, 1, service.MAX_SLOTS] | None = None,
+    ) -> None:
+        require_admin(interaction)
+        session = session_of(interaction)
+        ended_at = None
+        if ended:
+            started = [s for s in service.slots(conn, session) if s.resolved]
+            if number:
+                started = service.slots(conn, session)[number - 1:number]
+            if started:  # else stop_game says that there's nothing to stop
+                start = datetime.fromtimestamp(started[-1].starts_at, config.timezone)
+                ended_at = int(parse_end(ended, start).timestamp())
+        stopped = service.stop_game(conn, session, int(time.time()), number, ended_at)
+        name = render.esc(service.get_game(conn, stopped.game_id).name)
+        took = render.length_label((stopped.ends_at - stopped.starts_at) / 60)
+        await interaction.response.send_message(
+            f"⏹️ **{name}** ended {render.ts(stopped.ends_at, 't')}: played {took}.", ephemeral=True
+        )
+        if stopped.rating_message_id is not None:  # it shows the time played
+            embed, view = bot.render_rating(session, stopped)
+            await bot.edit_message(session, stopped.rating_message_id, embed=embed, view=view)
+        await bot.tick()
+
     @slot.command(name="cancel", description="Stop the running game, e.g. for tech issues, and ask everyone what went wrong")
     @app_commands.describe(
         reason="What went wrong; shown to everyone, also when the game comes up at a later LAN",

@@ -78,7 +78,9 @@ CREATE TABLE IF NOT EXISTS slots (
     -- 1 if the cancelled game can be voted for again at this LAN.
     play_again        INTEGER NOT NULL DEFAULT 0,
     -- The game an admin picked with /slot start, instead of the vote's winner.
-    chosen_game_id    INTEGER REFERENCES games (id)
+    chosen_game_id    INTEGER REFERENCES games (id),
+    -- 1 once an admin said when the game really ended (/slot stop).
+    stopped           INTEGER NOT NULL DEFAULT 0
 );
 
 -- Why a game was cancelled, in the players' words. Shown at later LANs.
@@ -174,6 +176,7 @@ _ADDED_COLUMNS = [
     ("slots", "cancelled_at", "INTEGER"),
     ("slots", "play_again", "INTEGER NOT NULL DEFAULT 0"),
     ("slots", "chosen_game_id", "INTEGER REFERENCES games (id)"),
+    ("slots", "stopped", "INTEGER NOT NULL DEFAULT 0"),
 ]
 
 
