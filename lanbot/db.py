@@ -80,7 +80,25 @@ CREATE TABLE IF NOT EXISTS slots (
     -- The game an admin picked with /slot start, instead of the vote's winner.
     chosen_game_id    INTEGER REFERENCES games (id),
     -- 1 once an admin said when the game really ended (/slot stop).
-    stopped           INTEGER NOT NULL DEFAULT 0
+    stopped           INTEGER NOT NULL DEFAULT 0,
+    -- The end (unix time) players were last reminded of. A moved end is announced again.
+    reminded_end      INTEGER
+);
+
+-- Games suggested while no LAN is open. The server's next LAN takes them over.
+CREATE TABLE IF NOT EXISTS ideas (
+    id           INTEGER PRIMARY KEY,
+    guild_id     INTEGER NOT NULL,
+    name         TEXT    NOT NULL,
+    norm_name    TEXT    NOT NULL,
+    suggested_by INTEGER NOT NULL,
+    link         TEXT,
+    genres       TEXT,
+    modes        TEXT,
+    image_url    TEXT,
+    max_players  INTEGER,
+    play_minutes INTEGER,
+    UNIQUE (guild_id, norm_name)
 );
 
 -- Why a game was cancelled, in the players' words. Shown at later LANs.
@@ -177,6 +195,7 @@ _ADDED_COLUMNS = [
     ("slots", "play_again", "INTEGER NOT NULL DEFAULT 0"),
     ("slots", "chosen_game_id", "INTEGER REFERENCES games (id)"),
     ("slots", "stopped", "INTEGER NOT NULL DEFAULT 0"),
+    ("slots", "reminded_end", "INTEGER"),
 ]
 
 

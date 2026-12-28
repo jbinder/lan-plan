@@ -25,6 +25,8 @@ TICK_SECONDS = 20
 # After a LAN's channel can't be reached, leave that LAN alone for a while, so a
 # deleted channel or missing permission doesn't cause a failed request every tick.
 UNREACHABLE_PAUSE_SECONDS = 600
+# How many saved ideas a new LAN takes over per scheduler round.
+IDEAS_PER_ROUND = 10
 # Pictures for phase changes, drawn by assets/build_banners.py.
 BANNERS = Path(__file__).parent / "banners"
 
@@ -665,6 +667,9 @@ class LanBot(discord.Client):
                     session = await self.follow_outline(session, now)
                     if session.phase is service.Phase.PLAYING:
                         await self.run_session(session, now)
+                        await self.remind_of_end(session, now)
+                    elif session.phase is service.Phase.SUGGEST:
+                        await self.take_ideas(session)
                 except (discord.Forbidden, discord.NotFound) as exc:
                     log.warning("LAN %s can't post right now (%s); trying again later", session_id, exc)
                     self._unreachable_until[session_id] = time.time() + UNREACHABLE_PAUSE_SECONDS
@@ -700,6 +705,56 @@ class LanBot(discord.Client):
         except PhaseChanged:
             pass  # an admin was quicker; nothing left to announce
         return service.get_session(self.conn, session.id)
+
+    async def post_card(self, session: Session, game: service.Game) -> discord.Message:
+        """Post a new suggestion's card. Without a card nobody could vote on it, so if that fails
+        the suggestion is undone."""
+        try:
+            await self.images.fetch(game.image_url)
+            channel = await self.channel_for(session)
+            if channel is None:
+                raise UserError(f"I can't post in <#{session.channel_id}>. Check my permissions.")
+            attach = await self.can_attach(session)
+            embed, view = self.render_suggestion(session, game, attach)
+            message = await channel.send(embed=embed, view=view, files=self.image_files(game, attach))
+        except Exception:
+            service.delete_game(self.conn, game)
+            raise
+        service.set_game_message(self.conn, game.id, message.id)
+        return message
+
+    async def take_ideas(self, session: Session) -> None:
+        """Suggest the games saved while no LAN was open, in the name of who saved them.
+        A few per round, so that other LANs don't have to wait."""
+        posted = 0
+        for idea in service.ideas(self.conn, session.guild_id):
+            session = service.get_session(self.conn, session.id)  # it may move on while cards are posted
+            if session.phase is not service.Phase.SUGGEST or posted >= IDEAS_PER_ROUND:
+                return
+            if service.find_game(self.conn, session, idea.name) is None:
+                try:
+                    game = service.suggest(self.conn, session, idea.suggested_by, idea.name, idea.details)
+                except UserError:
+                    continue  # that player's or the LAN's limit is reached: keep it for another LAN
+                try:
+                    await self.post_card(session, game)
+                except (discord.Forbidden, discord.NotFound):
+                    raise  # the channel can't be used: the scheduler tries again later
+                except discord.HTTPException:
+                    log.warning("Couldn't post the card of idea %d in LAN %r", idea.id, session.name)
+                    continue
+                posted += 1
+            service.forget_idea(self.conn, idea)
+
+    async def remind_of_end(self, session: Session, now: int) -> None:
+        all_slots = service.slots(self.conn, session)
+        slot = service.due_reminder(all_slots, now, self.config.end_reminder_minutes * 60)
+        channel = await self.channel_for(session) if slot else None
+        if channel is None:
+            return
+        vote = next((s.vote_message_id for s in all_slots if s.vote_open), None)
+        await channel.send(render.end_reminder(session, slot, service.get_game(self.conn, slot.game_id), vote))
+        service.mark_reminded(self.conn, slot)
 
     async def start_on_time(self, session: Session, channel: discord.abc.Messageable, attach: bool) -> None:
         try:

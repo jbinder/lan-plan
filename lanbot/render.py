@@ -12,11 +12,13 @@ from .service import (
     PHASE_LABEL,
     Feedback,
     Game,
+    Idea,
     LENGTH_VERDICTS,
     MyVotes,
     PastLength,
     Phase,
     Play,
+    PlayedGame,
     RankedGame,
     RatingSummary,
     Session,
@@ -533,6 +535,61 @@ def game_history(name: str, plays: list[Play]) -> discord.Embed:
         if play.notes:
             lines.append(f"📝 Notes{quotes(play.notes)}")
     return discord.Embed(title=f"History of {name}"[:256], description=clip(lines), colour=GREEN)
+
+
+def game_pages(games: list[PlayedGame]) -> list[discord.Embed]:
+    """All games played on a server with their ratings and notes, in as many pages as they need."""
+    pages: list[list[str]] = [[]]
+    size = 0
+    for place, game in enumerate(games, start=1):
+        average, count = game.rating
+        finished = [p.minutes for p in game.plays if not p.running and not p.cancelled]
+        head = f"**{place}. {esc(game.name)}**: {stars(average)}" + (f" ({count})" if count else "")
+        if finished:
+            times = "once" if len(finished) == 1 else f"{len(finished)} times"
+            head += f" · played {times}, {length_label(sum(finished) / len(finished))}"
+        entry = [head]
+        for play in game.plays[:3]:
+            if play.cancelled:
+                entry.append(f"🛑 {ts(play.starts_at, 'd')} cancelled{quotes(play.reasons)}")
+            if play.notes:
+                entry.append(f"📝 {ts(play.starts_at, 'd')}{quotes(play.notes)}")
+        text = clip(entry)
+        if pages[-1] and size + len(text) + 2 > DESCRIPTION_LIMIT:
+            pages.append([])
+            size = 0
+        pages[-1].append(text)
+        size += len(text) + 2
+    embeds = [
+        discord.Embed(
+            title="🎮 Games we've played", description="\n\n".join(page) or "No games played yet.", colour=GREEN
+        )
+        for page in pages
+    ]
+    if len(embeds) > 1:
+        for number, embed in enumerate(embeds, start=1):
+            embed.set_footer(text=f"Page {number} of {len(embeds)}: /games page:{number % len(embeds) + 1}")
+    return embeds
+
+
+def ideas(saved: list[Idea], names: Names) -> discord.Embed:
+    lines = [
+        f"• {f'[{esc(i.name)}]({_md_url(i.details.link)})' if i.details.link else esc(i.name)}, "
+        f"by {who(i.suggested_by, names)}"
+        for i in saved
+    ] or ["Nothing saved yet. Add a game with `/suggest`."]
+    return discord.Embed(title="💡 Ideas for the next LAN", description=clip(lines), colour=BLURPLE)
+
+
+def end_reminder(session: Session, slot: Slot, game: Game, vote_message_id: int | None) -> str:
+    text = f"⏳ **{esc(game.name)}** ends {ts(slot.ends_at, 'R')}."
+    if session.game_by_game:
+        text += " Playing longer is fine: an admin uses `/slot stop` when you've finished."
+    else:
+        text += " Need more time? An admin can change it with `/slot edit`."
+    if vote_message_id:
+        text += f"\n🗳️ [Vote for the next game]({message_link(session, vote_message_id)})"
+    return text
 
 
 VOTE_GROUPS = (

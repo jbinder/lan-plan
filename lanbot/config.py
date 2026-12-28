@@ -51,6 +51,7 @@ class Config:
     ratings_public: bool
     guild_id: int | None
     store_lookup: bool = True
+    end_reminder_minutes: int = 5
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -79,4 +80,5 @@ class Config:
             ratings_public=_bool(env, "RATINGS_PUBLIC", False),
             guild_id=_int(env, "GUILD_ID", 0) or None,
             store_lookup=_bool(env, "STORE_LOOKUP", True),
+            end_reminder_minutes=_int(env, "END_REMINDER_MINUTES", 5),
         )

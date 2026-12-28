@@ -9,6 +9,7 @@ from __future__ import annotations
 import random
 import re
 import sqlite3
+from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
 from enum import Enum
 from urllib.parse import urlsplit
@@ -172,6 +173,7 @@ class Slot:
     cancelled_at: int | None = None
     chosen_game_id: int | None = None  # picked by an admin, instead of the vote's winner
     stopped: bool = False  # an admin said when it really ended
+    reminded_end: int | None = None  # the end players were last reminded of
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Slot:
@@ -190,6 +192,7 @@ class Slot:
             cancelled_at=row["cancelled_at"],
             chosen_game_id=row["chosen_game_id"],
             stopped=bool(row["stopped"]),
+            reminded_end=row["reminded_end"],
         )
 
     @property
@@ -517,6 +520,65 @@ def suggest(
         return _insert_game(conn, session, user_id, name, details, in_pool=in_pool)
     except sqlite3.IntegrityError as exc:  # suggested at the same moment by someone else
         raise UserError(f"**{name}** has already been suggested.") from exc
+
+
+# --- ideas: suggestions while no LAN is open -------------------------------
+
+
+@dataclass(frozen=True)
+class Idea:
+    id: int
+    name: str
+    suggested_by: int
+    details: Details
+
+
+def ideas(conn: sqlite3.Connection, guild_id: int) -> list[Idea]:
+    """The games saved for the server's next LAN, oldest first."""
+    return [
+        Idea(r["id"], r["name"], r["suggested_by"], Details(*(r[c] for c in DETAIL_COLUMNS)))
+        for r in conn.execute("SELECT * FROM ideas WHERE guild_id = ? ORDER BY id", (guild_id,))
+    ]
+
+
+def add_idea(conn: sqlite3.Connection, guild_id: int, user_id: int, name: str, details: Details | None = None) -> Idea:
+    """Save a game for the next LAN. The limits are those of a LAN, so that it can take them all."""
+    name = clean_name(name)
+    details = clean_details(details)
+    with transaction(conn):
+        if open_session(conn, guild_id) is not None:
+            raise UserError("A LAN was just opened. Suggest the game again to add it there.")
+        saved = ideas(conn, guild_id)
+        if any(normalize(i.name) == normalize(name) for i in saved):
+            raise UserError(f"**{name}** is already saved for the next LAN.")
+        if sum(i.suggested_by == user_id for i in saved) >= MAX_SUGGESTIONS_PER_PLAYER:
+            raise UserError(
+                f"You've already saved {MAX_SUGGESTIONS_PER_PLAYER} games. "
+                "Remove one with `/ideas remove` to add another."
+            )
+        if len(saved) >= MAX_GAMES_PER_LAN:
+            raise UserError(f"{MAX_GAMES_PER_LAN} games are already saved, the most a LAN can have.")
+        columns = ", ".join(DETAIL_COLUMNS)
+        cur = conn.execute(
+            f"INSERT INTO ideas (guild_id, name, norm_name, suggested_by, {columns})"
+            f" VALUES (?, ?, ?, ?{', ?' * len(DETAIL_COLUMNS)})",
+            (guild_id, name, normalize(name), user_id, *(getattr(details, c) for c in DETAIL_COLUMNS)),
+        )
+    return Idea(cur.lastrowid, name, user_id, details)
+
+
+def remove_idea(conn: sqlite3.Connection, guild_id: int, name: str, user_id: int, is_admin: bool) -> Idea:
+    idea = next((i for i in ideas(conn, guild_id) if normalize(i.name) == normalize(name)), None)
+    if idea is None:
+        raise UserError(f"**{clean_name(name)}** isn't saved for the next LAN.")
+    if idea.suggested_by != user_id and not is_admin:
+        raise UserError("Only the player who suggested it, or an admin, can do this.")
+    forget_idea(conn, idea)
+    return idea
+
+
+def forget_idea(conn: sqlite3.Connection, idea: Idea) -> None:
+    conn.execute("DELETE FROM ideas WHERE id = ?", (idea.id,))
 
 
 # Raise this when the suggestion card's layout changes: on start, the bot then
@@ -1467,6 +1529,23 @@ def due_actions(all_slots: list[Slot], now: int, lead_seconds: int, by_hand: boo
     return actions
 
 
+def due_reminder(all_slots: list[Slot], now: int, reminder_seconds: int) -> Slot | None:
+    """The running game's time box, if everyone should be reminded now that it ends soon. Pure.
+    A box too short to be announced later than its start gets no reminder."""
+    for slot in all_slots:
+        remind_at = slot.ends_at - reminder_seconds
+        if (
+            reminder_seconds and slot.resolved and slot.game_id is not None and slot.cancelled_at is None
+            and slot.starts_at < remind_at <= now < slot.ends_at and slot.reminded_end != slot.ends_at
+        ):
+            return slot
+    return None
+
+
+def mark_reminded(conn: sqlite3.Connection, slot: Slot) -> None:
+    conn.execute("UPDATE slots SET reminded_end = ? WHERE id = ?", (slot.ends_at, slot.id))
+
+
 def set_vote_message(conn: sqlite3.Connection, slot: Slot, message_id: int) -> None:
     conn.execute("UPDATE slots SET vote_message_id = ? WHERE id = ?", (message_id, slot.id))
 
@@ -1753,7 +1832,6 @@ def name_suggestions(
     an existing spelling instead of adding a duplicate. Matches anywhere in the
     name, ignoring case; names starting with the typed text come first.
     """
-    needle = normalize(typed)
     current = {
         r["norm_name"]: r["name"]
         for r in conn.execute("SELECT name, norm_name FROM games WHERE session_id = ?", (session.id,))
@@ -1766,9 +1844,27 @@ def name_suggestions(
     ):
         earlier.setdefault(r["norm_name"], r["name"])  # newest spelling wins
     names = {**earlier, **current}
-    matches = [n for n in names if needle in n]
-    matches.sort(key=lambda n: (not n.startswith(needle), n))
-    return [(names[n], n in current) for n in matches[:limit]]
+    return [(names[n], n in current) for n in _matching(names, typed)[:limit]]
+
+
+def known_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int = 25) -> list[tuple[str, bool]]:
+    """Like name_suggestions while no LAN is open: (name, already saved for the next LAN)."""
+    saved = {normalize(i.name): i.name for i in ideas(conn, guild_id)}
+    names: dict[str, str] = {}
+    for r in conn.execute(
+        "SELECT g.name, g.norm_name FROM games g JOIN sessions s ON s.id = g.session_id"
+        " WHERE s.guild_id = ? ORDER BY g.id DESC",
+        (guild_id,),
+    ):
+        names.setdefault(r["norm_name"], r["name"])  # newest spelling wins
+    names.update(saved)
+    return [(names[n], n in saved) for n in _matching(names, typed)[:limit]]
+
+
+def _matching(names: Iterable[str], typed: str) -> list[str]:
+    """The normalized names that contain the typed text; those starting with it come first."""
+    needle = normalize(typed)
+    return sorted((n for n in names if needle in n), key=lambda n: (not n.startswith(needle), n))
 
 
 def played(conn: sqlite3.Connection, session: Session) -> list[tuple[Slot, Game, RatingSummary]]:
@@ -1843,7 +1939,7 @@ def earlier_feedback(conn: sqlite3.Connection, session: Session, name: str, now:
     return [p for p in plays if p.rating.count or p.notes or p.cancelled][:limit]
 
 
-def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int = 25) -> list[str]:
+def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int | None = 25) -> list[str]:
     """Names of the games played on this server, for autocomplete; the newest spelling of each."""
     names: dict[str, str] = {}
     for r in conn.execute(
@@ -1854,9 +1950,32 @@ def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int
         (guild_id,),
     ):
         names.setdefault(r["norm_name"], r["name"])
-    needle = normalize(typed)
-    matches = sorted((n for n in names if needle in n), key=lambda n: (not n.startswith(needle), n))
-    return [names[n] for n in matches[:limit]]
+    return [names[n] for n in _matching(names, typed)[:limit]]
+
+
+@dataclass(frozen=True)
+class PlayedGame:
+    """A game with everything players thought of it, over all LANs of a server."""
+
+    name: str
+    plays: list[Play]  # newest first
+
+    @property
+    def rating(self) -> tuple[float | None, int]:
+        """(average over all ratings, how many)."""
+        count = sum(p.rating.count for p in self.plays)
+        total = sum(p.rating.average * p.rating.count for p in self.plays if p.rating.count)
+        return (total / count if count else None), count
+
+
+def all_played(conn: sqlite3.Connection, guild_id: int, now: int) -> list[PlayedGame]:
+    """Every game played on this server, best rated first and unrated ones last."""
+    games = []
+    for name in played_names(conn, guild_id, "", limit=None):
+        plays = [play for _, play in _plays(conn, guild_id, name, now)]
+        if plays:
+            games.append(PlayedGame(name, plays))
+    return sorted(games, key=lambda g: (-(g.rating[0] or 0), -g.rating[1], normalize(g.name)))
 
 
 @dataclass(frozen=True)
