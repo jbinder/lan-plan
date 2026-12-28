@@ -60,6 +60,11 @@ class Session:
     ended_at: int | None = None
     open_mode: bool = False  # suggest until the LAN ends; every suggested game goes into the pool
     game_by_game: bool = False  # started without time boxes; they're added one at a time
+    summary_channel_id: int | None = None
+    summary_message_id: int | None = None
+    feedback_message_id: int | None = None
+    feedback_reminded: bool = False
+    feedback_closed: bool = False
 
     @classmethod
     def from_row(cls, row: sqlite3.Row) -> Session:
@@ -78,6 +83,11 @@ class Session:
             ended_at=row["ended_at"],
             open_mode=bool(row["open_mode"]),
             game_by_game=bool(row["game_by_game"]),
+            summary_channel_id=row["summary_channel_id"],
+            summary_message_id=row["summary_message_id"],
+            feedback_message_id=row["feedback_message_id"],
+            feedback_reminded=bool(row["feedback_reminded"]),
+            feedback_closed=bool(row["feedback_closed"]),
         )
 
 
@@ -1715,6 +1725,17 @@ def notes(conn: sqlite3.Connection, slot: Slot) -> list[tuple[int, str]]:
     ]
 
 
+def note_counts(conn: sqlite3.Connection, session: Session) -> dict[int, int]:
+    """{slot id: number of notes} for a LAN's games."""
+    return dict(
+        conn.execute(
+            "SELECT n.slot_id, COUNT(*) FROM slot_notes n JOIN slots sl ON sl.id = n.slot_id"
+            " WHERE sl.session_id = ? GROUP BY n.slot_id",
+            (session.id,),
+        ).fetchall()
+    )
+
+
 def rating_summary(conn: sqlite3.Connection, slot: Slot) -> RatingSummary:
     rows = conn.execute(
         "SELECT user_id, stars FROM ratings WHERE slot_id = ? ORDER BY stars DESC, user_id",
@@ -2091,6 +2112,50 @@ class Feedback:
     comments: list[tuple[int, str]]  # (user_id, comment)
 
 
+DAY = 86400
+
+
+def set_summary_message(conn: sqlite3.Connection, session: Session, channel_id: int, message_id: int) -> None:
+    conn.execute(
+        "UPDATE sessions SET summary_channel_id = ?, summary_message_id = ? WHERE id = ?",
+        (channel_id, message_id, session.id),
+    )
+
+
+def set_feedback_message(conn: sqlite3.Connection, session: Session, message_id: int) -> None:
+    conn.execute("UPDATE sessions SET feedback_message_id = ? WHERE id = ?", (message_id, session.id))
+
+
+def due_feedback_notice(session: Session, now: int, feedback_seconds: int) -> str | None:
+    """What to tell players about a LAN's feedback now: "remind" a day before it closes, "close"
+    once it has, or None. Pure. After more than a day offline, it's too late for a goodbye."""
+    closes = feedback_closes_at(session, feedback_seconds)
+    if closes is None or session.feedback_closed:
+        return None
+    if closes <= now < closes + DAY:
+        return "close"
+    # With a feedback window of a day or less, a reminder would follow the end of the LAN at once.
+    if feedback_seconds > DAY and closes - DAY <= now < closes and not session.feedback_reminded:
+        return "remind"
+    return None
+
+
+def awaiting_feedback(conn: sqlite3.Connection, now: int, feedback_seconds: int) -> list[int]:
+    """Ids of ended LANs that may still need a feedback notice."""
+    return [
+        r["id"]
+        for r in conn.execute(
+            "SELECT id FROM sessions WHERE phase = 'ended' AND feedback_closed = 0 AND ended_at > ? ORDER BY id",
+            (now - feedback_seconds - DAY,),
+        )
+    ]
+
+
+def mark_feedback_notice(conn: sqlite3.Connection, session: Session, notice: str) -> None:
+    column = {"remind": "feedback_reminded", "close": "feedback_closed"}[notice]
+    conn.execute(f"UPDATE sessions SET {column} = 1 WHERE id = ?", (session.id,))
+
+
 def require_feedback_open(session: Session, now: int, feedback_seconds: int) -> None:
     """LAN feedback is open from the end of the LAN for the feedback window."""
     if session.phase is not Phase.ENDED:
@@ -2147,3 +2212,44 @@ def feedback(conn: sqlite3.Connection, session: Session) -> Feedback:
     average = sum(s for _, s in by_user) / len(by_user) if by_user else None
     comments = [(r["user_id"], r["comment"]) for r in rows if r["comment"]]
     return Feedback(len(by_user), average, by_user, comments)
+
+
+# --- everything ever suggested ----------------------------------------------
+
+
+@dataclass(frozen=True)
+class SuggestedGame:
+    """A game suggested on a server, at any LAN or for the next one."""
+
+    name: str
+    link: str | None
+    lans: int  # at how many LANs it was on the list
+    up: int
+    down: int
+    saved: bool  # an idea for the next LAN
+    played: PlayedGame | None
+
+
+def all_suggested(conn: sqlite3.Connection, guild_id: int, now: int) -> list[SuggestedGame]:
+    """Every game ever suggested or added on this server, by name."""
+    played_by_name = {normalize(g.name): g for g in all_played(conn, guild_id, now)}
+    saved = {normalize(i.name): i for i in ideas(conn, guild_id)}
+    found: dict[str, SuggestedGame] = {}
+    for r in conn.execute(
+        "SELECT g.name, g.norm_name, g.link,"
+        " (SELECT COUNT(*) FROM votes v WHERE v.game_id = g.id AND v.kind = 'up') AS up,"
+        " (SELECT COUNT(*) FROM votes v WHERE v.game_id = g.id AND v.kind = 'down') AS down"
+        " FROM games g JOIN sessions s ON s.id = g.session_id WHERE s.guild_id = ? ORDER BY g.id DESC",
+        (guild_id,),
+    ):
+        key = r["norm_name"]
+        newer = found.get(key)  # the newest spelling and link win
+        found[key] = SuggestedGame(
+            newer.name if newer else r["name"], (newer.link if newer else None) or r["link"],
+            (newer.lans if newer else 0) + 1, (newer.up if newer else 0) + r["up"],
+            (newer.down if newer else 0) + r["down"], key in saved, played_by_name.get(key),
+        )
+    for key, idea in saved.items():
+        if key not in found:
+            found[key] = SuggestedGame(idea.name, idea.details.link, 0, 0, 0, True, None)
+    return [found[key] for key in sorted(found)]

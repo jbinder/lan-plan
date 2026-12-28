@@ -5,6 +5,7 @@ from __future__ import annotations
 import time
 from dataclasses import replace
 from datetime import datetime, timedelta, timezone
+from typing import Literal
 
 import discord
 from discord import app_commands
@@ -21,6 +22,7 @@ LENGTH_HELP = "Usual play time in minutes, e.g. 90; the game's time box takes th
 SlotMinutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, 1440]
 Players = app_commands.Range[int, 1, service.MAX_PLAYERS]
 Minutes = app_commands.Range[int, service.MIN_SLOT_MINUTES, service.MAX_PLAY_MINUTES]
+GameList = Literal["played", "suggested"]
 
 
 def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a cycle
@@ -231,7 +233,8 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     async def lan_end_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
         session, summary = bot.enter_ended(session_of(interaction), may_attach(interaction))
-        await interaction.response.send_message(**summary)
+        posted = await interaction.response.send_message(**summary)
+        service.set_summary_message(conn, session, interaction.channel_id, posted.message_id)
         await bot.post_feedback(session)
 
     @lan.command(name="status", description="Show the current LAN and its phase")
@@ -528,13 +531,22 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
 
     bot.tree.add_command(ideas)
 
-    @bot.tree.command(name="games", description="List all games played on this server, with ratings and notes")
+    @bot.tree.command(name="games", description="List all games played on this server with ratings and notes, or all ever suggested")
     @app_commands.guild_only()
-    @app_commands.describe(page="Which page, if there are several", for_everyone="Show the list to everyone (default: only you)")
+    @app_commands.describe(
+        show="Games played, with ratings and notes, or all games ever suggested (default: played)",
+        page="Which page, if there are several",
+        for_everyone="Show the list to everyone (default: only you)",
+    )
     async def games(
-        interaction: discord.Interaction, page: app_commands.Range[int, 1, 999] = 1, for_everyone: bool = False
+        interaction: discord.Interaction, show: GameList = "played", page: app_commands.Range[int, 1, 999] = 1,
+        for_everyone: bool = False,
     ) -> None:
-        pages = render.game_pages(service.all_played(conn, interaction.guild_id, int(time.time())))
+        now = int(time.time())
+        if show == "suggested":
+            pages = render.suggested_pages(service.all_suggested(conn, interaction.guild_id, now))
+        else:
+            pages = render.game_pages(service.all_played(conn, interaction.guild_id, now))
         await interaction.response.send_message(embed=pages[min(page, len(pages)) - 1], ephemeral=not for_everyone)
 
     @bot.tree.command(name="ranking", description="Show the suggested games, best first")
@@ -811,6 +823,6 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         if session.phase in (Phase.SUGGEST, Phase.PLANNING):
             raise UserError(f"**{session.name}** hasn't started yet.")
         await interaction.response.send_message(
-            embed=render.ratings(session, service.played(conn, session), f"Ratings for {session.name}"),
+            embed=bot.ratings_embed(session),
             ephemeral=True,
         )

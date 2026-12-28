@@ -24,6 +24,7 @@ from .service import (
     RatingSummary,
     Session,
     Slot,
+    SuggestedGame,
     Tally,
     normalize,
 )
@@ -137,7 +138,7 @@ def _md_url(url: str) -> str:
     return url.replace("(", "%28").replace(")", "%29")
 
 
-def named(game: Game, bold: bool = False) -> str:
+def named(game: Game | SuggestedGame, bold: bool = False) -> str:
     """The game's name, linked to where to get it if it has a link."""
     name = discord.utils.escape_markdown(game.name)
     text = f"**{name}**" if bold else name
@@ -500,11 +501,15 @@ def cancelled(
     return embed, view
 
 
-def ratings(session: Session, played: list[tuple[Slot, Game, RatingSummary]], title: str) -> discord.Embed:
+def ratings(
+    session: Session, played: list[tuple[Slot, Game, RatingSummary]], title: str, notes: dict[int, int] | None = None
+) -> discord.Embed:
+    """`notes`: {slot id: number of notes}."""
     ordered = sorted(played, key=lambda p: (p[2].average is None, -(p[2].average or 0)))
     lines = [
         f"**{i}.** {esc(game.name)}: "
         + ("🛑 cancelled" if slot.cancelled_at and not summary.count else f"{stars(summary.average)} ({summary.count})")
+        + (f" · 📝 {notes[slot.id]}" if notes and slot.id in notes else "")
         + (f" · [rate]({message_link(session, slot.rating_message_id)})" if slot.rating_message_id else "")
         for i, (slot, game, summary) in enumerate(ordered, start=1)
     ] or ["No games played yet."]
@@ -540,36 +545,60 @@ def game_history(name: str, plays: list[Play]) -> discord.Embed:
 
 def game_pages(games: list[PlayedGame]) -> list[discord.Embed]:
     """All games played on a server with their ratings and notes, in as many pages as they need."""
-    pages: list[list[str]] = [[]]
-    size = 0
+    entries = []
     for place, game in enumerate(games, start=1):
-        average, count = game.rating
-        finished = [p.minutes for p in game.plays if not p.running and not p.cancelled]
-        head = f"**{place}. {esc(game.name)}**: {stars(average)}" + (f" ({count})" if count else "")
-        if finished:
-            times = "once" if len(finished) == 1 else f"{len(finished)} times"
-            head += f" · played {times}, {length_label(sum(finished) / len(finished))}"
-        entry = [head]
+        entry = [f"**{place}. {esc(game.name)}**: {_played(game)}"]
         for play in game.plays[:3]:
             if play.cancelled:
                 entry.append(f"🛑 {ts(play.starts_at, 'd')} cancelled{quotes(play.reasons)}")
             if play.notes:
                 entry.append(f"📝 {ts(play.starts_at, 'd')}{quotes(play.notes)}")
-        text = clip(entry)
-        if pages[-1] and size + len(text) + 2 > DESCRIPTION_LIMIT:
+        entries.append(clip(entry))
+    return _pages("🎮 Games we've played", entries, "No games played yet.", "/games", "\n\n")
+
+
+def suggested_pages(games: list[SuggestedGame]) -> list[discord.Embed]:
+    """All games ever suggested on a server, played or not, in as many pages as they need."""
+    entries = []
+    for game in games:
+        parts = [named(game, bold=True)]
+        if game.lans:
+            votes = f": 👍 {game.up} 👎 {game.down}" if game.up or game.down else ""
+            parts.append(f"at {game.lans} LAN{'s' if game.lans != 1 else ''}{votes}")
+        if game.saved:
+            parts.append("💡 saved for the next LAN")
+        parts.append(_played(game.played) if game.played else "not played yet")
+        entries.append("• " + " · ".join(parts))
+    return _pages(
+        f"📚 All games ever suggested ({len(games)})", entries, "No games suggested yet. Add one with `/suggest`.",
+        "/games show:suggested", "\n",
+    )
+
+
+def _played(game: PlayedGame) -> str:
+    """"⭐ 4.5 (4) · played 2 times, 1 h 30 min"."""
+    average, count = game.rating
+    text = stars(average) + (f" ({count})" if count else "")
+    finished = [p.minutes for p in game.plays if not p.running and not p.cancelled]
+    if finished:
+        times = "once" if len(finished) == 1 else f"{len(finished)} times"
+        text += f" · played {times}, {length_label(sum(finished) / len(finished))}"
+    return text
+
+
+def _pages(title: str, entries: list[str], empty: str, command: str, separator: str) -> list[discord.Embed]:
+    pages: list[list[str]] = [[]]
+    size = 0
+    for text in entries:
+        if pages[-1] and size + len(text) + len(separator) > DESCRIPTION_LIMIT:
             pages.append([])
             size = 0
         pages[-1].append(text)
-        size += len(text) + 2
-    embeds = [
-        discord.Embed(
-            title="🎮 Games we've played", description="\n\n".join(page) or "No games played yet.", colour=GREEN
-        )
-        for page in pages
-    ]
+        size += len(text) + len(separator)
+    embeds = [discord.Embed(title=title, description=separator.join(p) or empty, colour=GREEN) for p in pages]
     if len(embeds) > 1:
         for number, embed in enumerate(embeds, start=1):
-            embed.set_footer(text=f"Page {number} of {len(embeds)}: /games page:{number % len(embeds) + 1}")
+            embed.set_footer(text=f"Page {number} of {len(embeds)}: {command} page:{number % len(embeds) + 1}")
     return embeds
 
 
@@ -709,6 +738,39 @@ def feedback_prompt(
         view.add_item(LanRate(session.id, value))
     view.add_item(FeedbackComment(session.id))
     return embed, view
+
+
+def feedback_reminder(session: Session, closes_at: int) -> str:
+    text = (
+        f"⏰ Feedback for **{session.name}** closes {ts(closes_at, 'R')}. Last chance to rate the games and add "
+        "your notes! `/myvotes` shows what you haven't rated yet."
+    )
+    if session.feedback_message_id:
+        text += f"\n💬 [Rate the whole LAN]({message_link(session, session.feedback_message_id)})"
+    return text
+
+
+def goodbye(session: Session, played: list[tuple[Slot, Game, RatingSummary]], fb: Feedback, next_lan: Session | None) -> str:
+    """The very last message of a LAN, once its feedback has closed."""
+    lines = [f"🙏 Feedback for **{session.name}** is closed. Thank you all for playing, voting and rating!"]
+    games = {game.id for slot, game, _ in played if not slot.cancelled_at}
+    facts = [f"We played {len(games)} game{'s' if len(games) != 1 else ''}"] if games else []
+    if fb.count:
+        facts.append(f"you gave the LAN {stars(fb.average)}" if facts else f"You gave the LAN {stars(fb.average)}")
+    if facts:
+        lines.append(" and ".join(facts) + ".")
+    best = max((s.average for _, _, s in played if s.count), default=None)
+    if best is not None:
+        names = list(dict.fromkeys(esc(game.name) for _, game, s in played if s.average == best))
+        shown = ", ".join(names[:MAX_QUOTES]) + (f" and {len(names) - MAX_QUOTES} more" if len(names) > MAX_QUOTES else "")
+        lines.append(f"🏆 Best rated: **{shown}** ({stars(best)})")
+    if next_lan:
+        lines.append(f"\n**{esc(next_lan.name)}** is already open. We look forward to seeing you there! 🎮")
+    else:
+        lines.append(
+            "\nWe look forward to the next one! 🎮 Got an idea for a game? `/suggest` saves it for the next LAN."
+        )
+    return "\n".join(lines)
 
 
 def feedback_report(session: Session, fb: Feedback, public: bool, names: Names | None = None) -> discord.Embed:

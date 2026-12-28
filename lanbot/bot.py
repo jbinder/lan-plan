@@ -235,6 +235,7 @@ class LanBot(discord.Client):
             embed, view = self.render_rating(session, slot)
             await interaction.response.edit_message(embed=embed, view=view)
             await interaction.followup.send(confirmation, ephemeral=True)
+            await self.refresh_summary(session)
 
         await self._button(interaction, run)
 
@@ -321,6 +322,7 @@ class LanBot(discord.Client):
                     await interaction.message.edit(embed=embed, view=view)
                 except discord.HTTPException:
                     log.warning("Couldn't update a rating message in LAN %r", session.name)
+            await self.refresh_summary(session)
 
         await self._button(interaction, run)
 
@@ -543,17 +545,35 @@ class LanBot(discord.Client):
         session = service.end_session(self.conn, session, int(time.time()))
         return session, {
             "content": f"🏁 **{session.name}** is over. Thanks for playing!",
-            **self.with_banner("ended", attach, render.ratings(
-                session, service.played(self.conn, session), f"Ratings for {session.name}"
-            )),
+            **self.with_banner("ended", attach, self.ratings_embed(session)),
         }
+
+    def ratings_embed(self, session: Session) -> discord.Embed:
+        return render.ratings(
+            session, service.played(self.conn, session), f"Ratings for {session.name}",
+            service.note_counts(self.conn, session),
+        )
+
+    async def refresh_summary(self, session: Session) -> None:
+        """Show new ratings and notes on the summary posted when the LAN ended."""
+        if session.summary_message_id is None:
+            return
+        try:
+            channel = self.get_partial_messageable(session.summary_channel_id)
+            message = await channel.fetch_message(session.summary_message_id)
+            # The banner is only there if it could be attached; its file stays with the message.
+            banner = [render.banner("attachment://ended.png")] if len(message.embeds) > 1 else []
+            await message.edit(embeds=[*banner, self.ratings_embed(session)])
+        except discord.HTTPException:
+            log.warning("Couldn't update the summary of LAN %r", session.name)
 
     async def post_feedback(self, session: Session) -> None:
         channel = await self.channel_for(session)
         if channel is None:
             return
         embed, view = self.render_feedback(session)
-        await channel.send(embed=embed, view=view)
+        message = await channel.send(embed=embed, view=view)
+        service.set_feedback_message(self.conn, session, message.id)
 
     def slot_number(self, session: Session, slot: Slot) -> int:
         ids = [s.id for s in service.slots(self.conn, session)]
@@ -651,6 +671,7 @@ class LanBot(discord.Client):
         async with self._tick_lock:
             try:
                 ids = [r["id"] for r in self.conn.execute("SELECT id FROM sessions WHERE phase != 'ended'")]
+                ids += service.awaiting_feedback(self.conn, int(time.time()), self.feedback_seconds)
             except Exception:
                 log.exception("Scheduler couldn't read the LANs")
                 return
@@ -661,9 +682,10 @@ class LanBot(discord.Client):
                 try:
                     # Read fresh: commands may have changed it while earlier LANs were handled.
                     session = service.get_session(self.conn, session_id)
-                    if session.phase is service.Phase.ENDED:
-                        continue
                     now = int(time.time())
+                    if session.phase is service.Phase.ENDED:
+                        await self.follow_feedback(session, now)
+                        continue
                     session = await self.follow_outline(session, now)
                     if session.phase is service.Phase.PLAYING:
                         await self.run_session(session, now)
@@ -675,6 +697,22 @@ class LanBot(discord.Client):
                     self._unreachable_until[session_id] = time.time() + UNREACHABLE_PAUSE_SECONDS
                 except Exception:
                     log.exception("Scheduler failed for LAN %r", session.name if session else session_id)
+
+    async def follow_feedback(self, session: Session, now: int) -> None:
+        """After the LAN: remind players a day before feedback closes, and say goodbye once it has."""
+        notice = service.due_feedback_notice(session, now, self.feedback_seconds)
+        channel = await self.channel_for(session) if notice else None
+        if channel is None:
+            return
+        if notice == "remind":
+            closes = service.feedback_closes_at(session, self.feedback_seconds)
+            await channel.send(render.feedback_reminder(session, closes), embed=self.ratings_embed(session))
+        else:
+            await channel.send(render.goodbye(
+                session, service.played(self.conn, session), service.feedback(self.conn, session),
+                service.open_session(self.conn, session.guild_id),
+            ))
+        service.mark_feedback_notice(self.conn, session, notice)
 
     async def follow_outline(self, session: Session, now: int) -> Session:
         """Switch phases when the outline's times are reached, and announce it."""
@@ -699,7 +737,8 @@ class LanBot(discord.Client):
             elif change == "end":
                 session, summary = self.enter_ended(session, attach)
                 try:
-                    await channel.send(**summary)
+                    message = await channel.send(**summary)
+                    service.set_summary_message(self.conn, session, session.channel_id, message.id)
                 finally:
                     await self.post_feedback(session)  # even if the summary couldn't be sent
         except PhaseChanged:

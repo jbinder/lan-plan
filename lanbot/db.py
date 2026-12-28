@@ -27,6 +27,14 @@ CREATE TABLE IF NOT EXISTS sessions (
     -- 1: started without a schedule; each game's time box is added once the one before is picked.
     game_by_game   INTEGER NOT NULL DEFAULT 0,
     ended_at       INTEGER,
+    -- The summary posted at the end, kept up to date while feedback is open, and the
+    -- feedback message below it.
+    summary_channel_id  INTEGER,
+    summary_message_id  INTEGER,
+    feedback_message_id INTEGER,
+    -- 1 once players were reminded that feedback closes, and told that it has closed.
+    feedback_reminded   INTEGER NOT NULL DEFAULT 0,
+    feedback_closed     INTEGER NOT NULL DEFAULT 0,
     created_at     INTEGER NOT NULL
 );
 -- At most one LAN that is not ended per server.
@@ -184,6 +192,11 @@ _ADDED_COLUMNS = [
     ("sessions", "ended_at", "INTEGER"),
     ("sessions", "open_mode", "INTEGER NOT NULL DEFAULT 0"),
     ("sessions", "game_by_game", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "summary_channel_id", "INTEGER"),
+    ("sessions", "summary_message_id", "INTEGER"),
+    ("sessions", "feedback_message_id", "INTEGER"),
+    ("sessions", "feedback_reminded", "INTEGER NOT NULL DEFAULT 0"),
+    ("sessions", "feedback_closed", "INTEGER NOT NULL DEFAULT 0"),
     ("games", "link", "TEXT"),
     ("games", "genres", "TEXT"),
     ("games", "modes", "TEXT"),
