@@ -15,6 +15,10 @@ The bot switches phases on time and announces each one, or admins switch by hand
 
 The image is about 60 MB and the bot uses around 35–50 MB of RAM.
 
+![Four messages from the bot: a suggested game with votes, the live vote for the next game, a rating with notes, and the summary at the end of a LAN](assets/screenshot.png)
+
+*Example with made-up players.*
+
 ## Try it
 
 To try LAN.plan without hosting it, add the hosted test instance to your server:
