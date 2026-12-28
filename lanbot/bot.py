@@ -360,19 +360,16 @@ class LanBot(discord.Client):
 
     def render_suggestion(self, session: Session, game: service.Game, attach: bool = False):  # noqa: ANN201
         tally = service.tally(self.conn, game.id)
-        history = service.rating_history(self.conn, session.guild_id, game.name, session.id)  # per LAN
         return render.suggestion(
             game,
             tally,
             vetoed=tally.veto >= self.config.veto_threshold,
             voting_open=session.phase is service.Phase.SUGGEST,
-            history=history,
+            earlier=service.earlier_feedback(self.conn, session, game.name, int(time.time())),
             image=self.image_ref(game, attach),
             voters=service.voters(self.conn, game.id),
             names=self.names(session),
             lengths=service.past_lengths(self.conn, session).get(service.normalize(game.name)),
-            cancellations=service.past_cancellations(self.conn, session, game.name),
-            notes=service.past_notes(self.conn, session, game.name),
         )
 
     # --- game images ------------------------------------------------------

@@ -1243,19 +1243,6 @@ def cancel_reasons(conn: sqlite3.Connection, slot: Slot) -> list[tuple[int, str]
     ]
 
 
-def past_cancellations(conn: sqlite3.Connection, session: Session, name: str) -> list[tuple[str, list[str]]]:
-    """The last times a game was cancelled at earlier LANs on this server: (LAN name, reasons)."""
-    rows = conn.execute(
-        "SELECT sl.*, s.name AS lan FROM slots sl"
-        " JOIN games g ON g.id = sl.game_id"
-        " JOIN sessions s ON s.id = sl.session_id"
-        " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ? AND sl.cancelled_at IS NOT NULL"
-        " ORDER BY sl.starts_at DESC LIMIT 3",
-        (session.guild_id, session.id, normalize(name)),
-    ).fetchall()
-    return [(r["lan"], [reason for _, reason in cancel_reasons(conn, Slot.from_row(r))]) for r in rows]
-
-
 def remove_slot(conn: sqlite3.Connection, session: Session, number: int) -> Slot:
     """Remove a time box by its 1-based position in the schedule."""
     require_phase(session, Phase.SUGGEST, Phase.PLANNING, Phase.PLAYING)
@@ -1597,22 +1584,6 @@ def notes(conn: sqlite3.Connection, slot: Slot) -> list[tuple[int, str]]:
     ]
 
 
-def past_notes(conn: sqlite3.Connection, session: Session, name: str) -> list[str]:
-    """What players wrote about a game at earlier LANs on this server, newest LAN first."""
-    return [
-        r["note"]
-        for r in conn.execute(
-            "SELECT n.note FROM slot_notes n"
-            " JOIN slots sl ON sl.id = n.slot_id"
-            " JOIN games g ON g.id = sl.game_id"
-            " JOIN sessions s ON s.id = sl.session_id"
-            " WHERE s.guild_id = ? AND s.id != ? AND g.norm_name = ?"
-            " ORDER BY sl.starts_at DESC, n.rowid",
-            (session.guild_id, session.id, normalize(name)),
-        )
-    ]
-
-
 def rating_summary(conn: sqlite3.Connection, slot: Slot) -> RatingSummary:
     rows = conn.execute(
         "SELECT user_id, stars FROM ratings WHERE slot_id = ? ORDER BY stars DESC, user_id",
@@ -1621,23 +1592,6 @@ def rating_summary(conn: sqlite3.Connection, slot: Slot) -> RatingSummary:
     by_user = [(r["user_id"], r["stars"]) for r in rows]
     average = sum(s for _, s in by_user) / len(by_user) if by_user else None
     return RatingSummary(len(by_user), average, by_user)
-
-
-def rating_history(
-    conn: sqlite3.Connection, guild_id: int, name: str, exclude_session_id: int
-) -> list[tuple[str, float, int]]:
-    """Average rating of a game at earlier LANs on this server: (LAN name, average, count)."""
-    rows = conn.execute(
-        "SELECT s.name, AVG(r.stars) AS avg, COUNT(r.stars) AS n"
-        " FROM ratings r"
-        " JOIN slots sl ON sl.id = r.slot_id"
-        " JOIN games g ON g.id = sl.game_id"
-        " JOIN sessions s ON s.id = sl.session_id"
-        " WHERE s.guild_id = ? AND g.norm_name = ? AND s.id != ?"
-        " GROUP BY sl.id ORDER BY s.id DESC LIMIT 3",
-        (guild_id, normalize(name), exclude_session_id),
-    ).fetchall()
-    return [(r["name"], r["avg"], r["n"]) for r in rows]
 
 
 def past_ratings(conn: sqlite3.Connection, session: Session) -> dict[str, tuple[float, int]]:
@@ -1801,19 +1755,20 @@ class Play:
         return (self.ends_at - self.starts_at) / 60
 
 
-def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -> tuple[str, list[Play]]:
-    """The game's name and every time it was played on this server, newest first."""
+def _plays(
+    conn: sqlite3.Connection, guild_id: int, name: str, now: int, other_than: int | None = None
+) -> list[tuple[str, Play]]:
+    """(the game's name then, play) for every time a game was played on this server, newest
+    first, without the LAN `other_than`."""
     rows = conn.execute(
         "SELECT sl.*, g.name AS game, s.name AS lan, s.ended_at FROM slots sl"
         " JOIN games g ON g.id = sl.game_id"
         " JOIN sessions s ON s.id = sl.session_id"
         " WHERE s.guild_id = ? AND g.norm_name = ? AND sl.resolved = 1"
-        "   AND (s.ended_at IS NULL OR sl.starts_at < s.ended_at)"
+        "   AND (s.ended_at IS NULL OR sl.starts_at < s.ended_at) AND s.id IS NOT ?"
         " ORDER BY sl.starts_at DESC",
-        (guild_id, normalize(name)),
+        (guild_id, normalize(name), other_than),
     ).fetchall()
-    if not rows:
-        raise UserError(f"**{clean_name(name)}** hasn't been played on this server yet.")
     plays = []
     for r in rows:
         slot = Slot.from_row(r)
@@ -1821,13 +1776,28 @@ def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -
         ends_at = slot.cancelled_at if cancelled else slot.ends_at
         if r["ended_at"]:
             ends_at = min(ends_at, r["ended_at"])
-        plays.append(Play(
+        plays.append((r["game"], Play(
             r["lan"], slot.starts_at, ends_at, not cancelled and ends_at > now,
             rating_summary(conn, slot), length_votes(conn, slot),
             cancelled, tuple(reason for _, reason in cancel_reasons(conn, slot)),
             tuple(note for _, note in notes(conn, slot)),
-        ))
-    return rows[0]["game"], plays
+        )))
+    return plays
+
+
+def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -> tuple[str, list[Play]]:
+    """The game's newest name and every time it was played on this server, newest first."""
+    found = _plays(conn, guild_id, name, now)
+    if not found:
+        raise UserError(f"**{clean_name(name)}** hasn't been played on this server yet.")
+    return found[0][0], [play for _, play in found]
+
+
+def earlier_feedback(conn: sqlite3.Connection, session: Session, name: str, now: int, limit: int = 3) -> list[Play]:
+    """The last times a game was played at other LANs on this server that players rated or
+    wrote about, or that were cancelled. Each keeps its own feedback, since opinions change."""
+    plays = [play for _, play in _plays(conn, session.guild_id, name, now, other_than=session.id)]
+    return [p for p in plays if p.rating.count or p.notes or p.cancelled][:limit]
 
 
 def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int = 25) -> list[str]:

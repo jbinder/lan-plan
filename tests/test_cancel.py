@@ -158,14 +158,15 @@ def test_later_lans_show_why_and_learn_no_length(conn):
     service.end_session(conn, session, NOW + 20 * MIN)
 
     later = service.create_session(conn, 1, 10, "Second", False, NOW + WEEK)
-    assert service.past_cancellations(conn, later, "civ") == [("First", ["crash"])]
-    assert service.past_cancellations(conn, session, "civ") == []
+    earlier = service.earlier_feedback(conn, later, "civ", NOW + WEEK)
+    assert [(p.lan, p.cancelled, p.reasons) for p in earlier] == [("First", True, ("crash",))]
+    assert service.earlier_feedback(conn, session, "civ", NOW + WEEK) == []
     assert "civ" not in service.past_lengths(conn, later)
     game = service.suggest(conn, later, 7, "Civ")
     card, _ = render.suggestion(
-        game, service.Tally(), False, True, cancellations=service.past_cancellations(conn, later, "Civ")
+        game, service.Tally(), False, True, earlier=earlier
     )
-    assert '🛑 Cancelled at First: "crash"' in card.description
+    assert f'**First**, <t:{NOW}:D>: 🛑 cancelled\nWhy: "crash"' in card.description
     text = render.game_history(*service.game_history(conn, 1, "Civ", NOW + WEEK)).description
     assert "**cancelled after 10 min**" in text and 'Why: "crash"' in text and "Played" not in text
 

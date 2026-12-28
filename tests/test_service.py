@@ -361,11 +361,13 @@ def test_rating_history_from_earlier_lans(conn, session):
     (first,) = service.slots(conn, session)
     service.resolve_slot(conn, first)
     service.rate(conn, first.id, BOB, 4, NOW, WEEK)
-    service.end_session(conn, session, NOW)
+    service.end_session(conn, session, first.ends_at)
 
     later = service.create_session(conn, GUILD, 10, "Summer LAN", False, NOW)
-    assert service.rating_history(conn, GUILD, "quake", later.id) == [("Winter LAN", 4.0, 1)]
-    assert service.rating_history(conn, 2, "quake", later.id) == []
+    (play,) = service.earlier_feedback(conn, later, "quake", NOW)
+    assert (play.lan, play.rating.average, play.rating.count) == ("Winter LAN", 4.0, 1)
+    other = service.create_session(conn, 2, 10, "Theirs", False, NOW)
+    assert service.earlier_feedback(conn, other, "quake", NOW) == []
 
 
 def test_new_lan_starts_with_a_clean_list(conn, session):

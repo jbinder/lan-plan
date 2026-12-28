@@ -158,7 +158,7 @@ This only happens with the command. If `lan_start` is set but there are no time 
 - **Voting:** 👍 and 👎 under each card. Clicking your current choice again removes it, and clicking another choice switches your vote. Each player has one vote per game. The card shows who voted 👍 and 👎 (by their name on the server, as plain text that never pings and shows the same on desktop and mobile), so you can spot your own vote: in one column per vote for up to 10 voters, and in one line per vote above that, so the card doesn't grow too tall. Vetoes only show their count.
 - **Your own votes:** `/myvotes` shows you, and only you, which games you haven't voted on yet, your 👍 / 👎 / ⛔ votes and how many vetoes you have left. Each game links to its card.
 - **Vetoes:** ⛔ is a strong vote against. Each player has `VETO_LIMIT` vetoes per LAN (2 by default), and `VETO_THRESHOLD` vetoes (1 by default) knock a game out.
-- **Earlier ratings:** a game rated at earlier LANs shows those ratings on its card.
+- **Earlier feedback:** a game played at earlier LANs shows on its card what players thought each time: the LAN and its date, the rating, the notes and, if it was cancelled, why. Each LAN keeps its own ratings and notes, so you can see how opinions change. The card shows the last three times; `/game history` shows all of them.
 - **Fixing games:** `/game edit` renames a game or changes its link, players or length, and updates its card. `/game remove` deletes a game with its votes and its card, for example a typo or a duplicate; vetoes on it are given back. Whoever suggested a game can do both during this phase; admins can do it at any time.
 - **Ranking:** `/ranking` lists the games by score (👍 − 👎), with vetoed games at the end.
 

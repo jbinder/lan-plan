@@ -225,18 +225,29 @@ def vote_lines(tally: Tally, voters: dict[str, list[int]], names: Names) -> list
     return lines
 
 
+def earlier_play(play: Play) -> list[str]:
+    """What players thought of a game at one earlier LAN, for its card."""
+    said = ["🛑 cancelled"] if play.cancelled else []
+    if play.rating.count:
+        said.append(f"{stars(play.rating.average)} ({play.rating.count})")
+    lines = [f"**{esc(play.lan)}**, {ts(play.starts_at, 'D')}" + (f": {' · '.join(said)}" if said else "")]
+    if play.reasons:
+        lines.append(f"Why{quotes(play.reasons)}")
+    if play.notes:
+        lines.append(f"📝 Notes{quotes(play.notes)}")
+    return lines
+
+
 def suggestion(
     game: Game,
     tally: Tally,
     vetoed: bool,
     voting_open: bool,
-    history: list[tuple[str, float, int]] = (),
+    earlier: Sequence[Play] = (),
     image: str | None = None,
     voters: dict[str, list[int]] | None = None,
     names: Names | None = None,
     lengths: PastLength | None = None,
-    cancellations: list[tuple[str, list[str]]] = (),
-    notes: Sequence[str] = (),
 ) -> tuple[discord.Embed, discord.ui.View]:
     names = names or {}
     lines = [f"Suggested by {who(game.suggested_by, names)}"]
@@ -254,17 +265,10 @@ def suggestion(
         lines += [""] + vote_lines(tally, voters, names)
     if vetoed:
         lines += ["", "⛔ **Vetoed:** out of the running."]
-    if history:
-        earlier = ", ".join(f"{name} {stars(avg)} ({n})" for name, avg, n in history)
-        lines += ["", f"Earlier LANs: {earlier}"]
     if lengths and length_history(lengths):
-        lines += ([] if history else [""]) + [f"Play time: {length_history(lengths)}"]
-    if notes:
-        lines += ["", f"📝 Notes from earlier LANs{quotes(notes)}"]
-    if cancellations:
-        lines.append("")
-    for lan, reasons in cancellations:
-        lines.append(f"🛑 Cancelled at {esc(lan)}{quotes(reasons)}")
+        lines += ["", f"Play time: {length_history(lengths)}"]
+    for play in earlier:
+        lines += ["", *earlier_play(play)]
     embed = discord.Embed(
         title=f"🎮 {game.name}",
         url=game.link,

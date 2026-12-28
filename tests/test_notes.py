@@ -19,12 +19,12 @@ def bot():
     return LanBot(config, db.connect(":memory:"))
 
 
-def played(bot, name="First", guild=1, public=False):
-    session = service.create_session(bot.conn, guild, 10, name, public, NOW)
+def played(bot, name="First", guild=1, public=False, start=NOW):
+    session = service.create_session(bot.conn, guild, 10, name, public, start)
     game = service.suggest(bot.conn, session, 7, "Civ")
     slot_id = bot.conn.execute(
         "INSERT INTO slots (session_id, starts_at, ends_at, game_id, resolved) VALUES (?, ?, ?, ?, 1)",
-        (session.id, NOW, NOW + 60 * MIN, game.id),
+        (session.id, start, start + 60 * MIN, game.id),
     ).lastrowid
     return session, service.get_slot(bot.conn, slot_id)
 
@@ -80,15 +80,41 @@ def test_anonymous_ratings_show_who_rated_but_not_their_stars(bot):
 def test_later_lans_of_the_server_show_the_notes(bot):
     session, slot = played(bot)
     note(bot, slot, 7, "more fun in teams")
-    assert service.past_notes(bot.conn, session, "Civ") == []  # not on the same LAN's card
+    assert service.earlier_feedback(bot.conn, session, "Civ", NOW) == []  # not on the same LAN's card
     service.end_session(bot.conn, session, NOW + 60 * MIN)
     later = service.create_session(bot.conn, 1, 10, "Second", False, NOW + WEEK)
     card, _ = bot.render_suggestion(later, service.suggest(bot.conn, later, 7, "civ"))
-    assert '📝 Notes from earlier LANs: "more fun in teams"' in card.description
+    assert f'**First**, <t:{NOW}:D>\n📝 Notes: "more fun in teams"' in card.description
     history = render.game_history(*service.game_history(bot.conn, 1, "Civ", NOW + WEEK))
     assert '📝 Notes: "more fun in teams"' in history.description
     other = service.create_session(bot.conn, 2, 10, "Theirs", False, NOW)
-    assert service.past_notes(bot.conn, other, "Civ") == []
+    assert service.earlier_feedback(bot.conn, other, "Civ", NOW) == []
+
+
+def test_each_lan_keeps_its_own_feedback(bot):
+    for number, (name, stars, text) in enumerate((("First", 2, "crashes"), ("Second", 5, "fixed now"))):
+        start = NOW + number * WEEK
+        session, slot = played(bot, name, start=start)
+        service.rate(bot.conn, slot.id, 7, stars, start, WEEK)
+        note(bot, slot, 7, text, start)
+        service.end_session(bot.conn, session, start + 60 * MIN)
+    later = service.create_session(bot.conn, 1, 10, "Third", False, NOW + 2 * WEEK)
+    text = bot.render_suggestion(later, service.suggest(bot.conn, later, 7, "Civ"))[0].description
+    second = f'**Second**, <t:{NOW + WEEK}:D>: ⭐ 5.0 (1)\n📝 Notes: "fixed now"'
+    first = f'**First**, <t:{NOW}:D>: ⭐ 2.0 (1)\n📝 Notes: "crashes"'
+    assert text.index(second) < text.index(first)  # newest first, never mixed
+
+
+def test_the_card_leaves_out_plays_without_feedback_and_old_ones(bot):
+    for number in range(5):
+        start = NOW + number * WEEK
+        session, slot = played(bot, f"LAN {number}", start=start)
+        if number != 4:
+            note(bot, slot, 7, "fun", start)
+        service.end_session(bot.conn, session, start + 60 * MIN)
+    later = service.create_session(bot.conn, 1, 10, "Later", False, NOW + 5 * WEEK)
+    plays = service.earlier_feedback(bot.conn, later, "Civ", NOW + 5 * WEEK)
+    assert [p.lan for p in plays] == ["LAN 3", "LAN 2", "LAN 1"]
 
 
 def test_the_button_and_form_save_a_note(bot, monkeypatch):
