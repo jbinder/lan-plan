@@ -98,6 +98,9 @@ CREATE TABLE IF NOT EXISTS ideas (
     image_url    TEXT,
     max_players  INTEGER,
     play_minutes INTEGER,
+    -- The card that told everyone about the idea.
+    channel_id   INTEGER,
+    message_id   INTEGER,
     UNIQUE (guild_id, norm_name)
 );
 
@@ -196,6 +199,8 @@ _ADDED_COLUMNS = [
     ("slots", "chosen_game_id", "INTEGER REFERENCES games (id)"),
     ("slots", "stopped", "INTEGER NOT NULL DEFAULT 0"),
     ("slots", "reminded_end", "INTEGER"),
+    ("ideas", "channel_id", "INTEGER"),
+    ("ideas", "message_id", "INTEGER"),
 ]
 
 

@@ -384,11 +384,11 @@ class LanBot(discord.Client):
         guild = getattr(channel, "guild", None)
         return bool(guild and channel.permissions_for(guild.me).attach_files)
 
-    def image_ref(self, game: service.Game, attach: bool) -> str | None:
+    def image_ref(self, game: service.Game | service.Details, attach: bool) -> str | None:
         path = self.images.cached(game.image_url) if attach else None
         return f"attachment://{path.name}" if path else game.image_url
 
-    def image_files(self, game: service.Game, attach: bool) -> list[discord.File]:
+    def image_files(self, game: service.Game | service.Details, attach: bool) -> list[discord.File]:
         path = self.images.cached(game.image_url) if attach else None
         return [discord.File(path, filename=path.name)] if path else []
 
@@ -722,6 +722,32 @@ class LanBot(discord.Client):
             raise
         service.set_game_message(self.conn, game.id, message.id)
         return message
+
+    async def post_idea(self, interaction: discord.Interaction, idea: service.Idea, attach: bool) -> None:
+        """Show everyone in this channel a game that was saved for the next LAN."""
+        guild_id = interaction.guild_id
+        await self.images.fetch(idea.details.image_url)
+        embed = render.idea_card(
+            idea, service.idea_feedback(self.conn, guild_id, idea.name, int(time.time())),
+            self.image_ref(idea.details, attach), service.names(self.conn, guild_id),
+        )
+        try:
+            # As an answer to the command, so it also works where the bot itself can't post.
+            message = await interaction.followup.send(
+                embed=embed, files=self.image_files(idea.details, attach), ephemeral=False, wait=True
+            )
+        except discord.HTTPException:
+            log.warning("Couldn't post the card of idea %d", idea.id)  # it's saved all the same
+        else:
+            service.set_idea_message(self.conn, idea, interaction.channel_id, message.id)
+
+    async def forget_idea_card(self, idea: service.Idea) -> None:
+        if idea.message_id is None:
+            return
+        try:
+            await self.get_partial_messageable(idea.channel_id).get_partial_message(idea.message_id).delete()
+        except discord.HTTPException:
+            log.warning("Couldn't delete the card of idea %d", idea.id)
 
     async def take_ideas(self, session: Session) -> None:
         """Suggest the games saved while no LAN was open, in the name of who saved them.

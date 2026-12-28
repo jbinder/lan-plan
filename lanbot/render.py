@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
+from dataclasses import astuple
 from urllib.parse import urlsplit
 
 import discord
@@ -570,6 +571,23 @@ def game_pages(games: list[PlayedGame]) -> list[discord.Embed]:
         for number, embed in enumerate(embeds, start=1):
             embed.set_footer(text=f"Page {number} of {len(embeds)}: /games page:{number % len(embeds) + 1}")
     return embeds
+
+
+def idea_card(idea: Idea, earlier: Sequence[Play], image: str | None, names: Names) -> discord.Embed:
+    """Tells everyone about a game suggested while no LAN is open. There's nothing to vote on yet."""
+    game = Game(0, 0, idea.name, idea.suggested_by, None, False, *astuple(idea.details))
+    lines = [f"Suggested by {who(idea.suggested_by, names)}"]
+    if game.link:
+        lines.append(get_it(game))
+    if details_line(game):
+        lines.append(details_line(game))
+    lines += ["", "💡 Saved for the next LAN. You can vote on it once that's open. Add your own ideas with `/suggest`."]
+    for play in earlier:
+        lines += ["", *earlier_play(play)]
+    embed = discord.Embed(title=f"🎮 {idea.name}", url=game.link, description=clip(lines), colour=BLURPLE)
+    if image:
+        embed.set_image(url=image)
+    return embed
 
 
 def ideas(saved: list[Idea], names: Names) -> discord.Embed:

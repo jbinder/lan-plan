@@ -355,6 +355,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
                 "in your name. `/ideas list` shows all saved games.",
                 ephemeral=True,
             )
+            await bot.post_idea(interaction, idea, may_attach(interaction))
             return
         session = service.get_session(conn, session.id)  # the phase may have moved on meanwhile
         existing = service.find_game(conn, session, game)
@@ -515,6 +516,7 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     async def ideas_remove(interaction: discord.Interaction, game: str) -> None:
         removed = service.remove_idea(conn, interaction.guild_id, game, interaction.user.id, is_admin(interaction))
         await interaction.response.send_message(f"🗑️ Removed **{render.esc(removed.name)}**.", ephemeral=True)
+        await bot.forget_idea_card(removed)
 
     @ideas_remove.autocomplete("game")
     async def saved_games(interaction: discord.Interaction, current: str):  # noqa: ANN202

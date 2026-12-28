@@ -52,13 +52,16 @@ def command(bot, *path, user=7, admin=False, **options):
     async def answer(content=None, **kwargs):
         answers.append(content or kwargs["embed"].description)
         answers.append(kwargs.get("ephemeral"))
+        if bot.fail and kwargs.get("embed"):
+            raise bot.fail
+        return SimpleNamespace(id=500 + len(answers))
 
     async def defer(**kwargs):
         pass
 
     rights = SimpleNamespace(manage_guild=admin)
     interaction = SimpleNamespace(
-        guild_id=1, permissions=rights, user=SimpleNamespace(id=user, roles=[], guild_permissions=rights),
+        guild_id=1, channel_id=20, permissions=rights, app_permissions=SimpleNamespace(attach_files=False), user=SimpleNamespace(id=user, roles=[], guild_permissions=rights),
         response=SimpleNamespace(send_message=answer, defer=defer), followup=SimpleNamespace(send=answer),
     )
     found = bot.tree.get_command(path[0])
@@ -89,6 +92,40 @@ def test_games_suggested_without_a_lan_join_the_next_one(bot):
     quake = service.find_game(bot.conn, session, "Quake")
     assert (quake.suggested_by, quake.max_players, quake.message_id) == (7, 8, 1)
     assert service.ideas(bot.conn, 1) == []
+
+
+def test_an_idea_is_shown_to_everyone(bot):
+    service.remember_name(bot.conn, 1, 7, "Ann")
+    first = lan(bot, now=NOW - 100 * MIN)
+    play(bot, first, "Quake", NOW - 90 * MIN, [4], "fun")
+    service.end_session(bot.conn, first, NOW - 10 * MIN)
+    confirmed, private, card, card_private = command(bot, "suggest", game="Quake", link="https://example.com/q")
+    assert "Saved" in confirmed and private is True and card_private is False
+    assert "Suggested by Ann" in card and "example.com" in card and "next LAN" in card
+    assert "**First**" in card and "⭐ 4.0 (1)" in card and '"fun"' in card
+    (idea,) = service.ideas(bot.conn, 1)
+    assert (idea.channel_id, idea.message_id) == (20, 504)
+
+
+def test_an_idea_stays_saved_if_its_card_cannot_be_posted(bot):
+    bot.fail = error(discord.Forbidden, 403)
+    command(bot, "suggest", game="Quake")
+    (idea,) = service.ideas(bot.conn, 1)
+    assert idea.message_id is None
+
+
+def test_removing_an_idea_deletes_its_card(bot, monkeypatch):
+    deleted = []
+
+    def messageable(channel_id):
+        async def delete():
+            deleted.append(channel_id)
+        return SimpleNamespace(get_partial_message=lambda message_id: SimpleNamespace(delete=delete))
+
+    monkeypatch.setattr(bot, "get_partial_messageable", messageable)
+    command(bot, "suggest", game="Quake")
+    command(bot, "ideas", "remove", game="Quake")
+    assert deleted == [20] and service.ideas(bot.conn, 1) == []
 
 
 def test_ideas_of_other_servers_stay_there(bot):

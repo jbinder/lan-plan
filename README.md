@@ -119,7 +119,7 @@ This gives the following outline, and the bot posts an announcement with a banne
 | 🏁 Ended | `RATING_GRACE_MINUTES` after the last game | `/lan feedback` | rate the LAN, write feedback, rate missed games |
 
 - **Only one LAN at a time per server.** Most commands only work once a LAN exists.
-- **Suggesting between LANs:** without an open LAN, `/suggest` saves the game as an idea. The next LAN takes all ideas over once it's created, each with a card and in the name of the player who had it. `/ideas list` shows them, and `/ideas remove` deletes one (whoever suggested it, or admins).
+- **Suggesting between LANs:** without an open LAN, `/suggest` saves the game as an idea and shows everyone a card in the channel where it was used. The next LAN takes all ideas over once it's created, each with a card and in the name of the player who had it. `/ideas list` shows them, and `/ideas remove` deletes one with its card (whoever suggested it, or admins).
 - **All times are optional.** If a time is left out, that phase change waits for an admin to run `/lan plan`, `/lan start` or `/lan end`. These commands also work before the planned time.
 - **Time boxes:** `lan_start`, `lan_end` and `slot_minutes` split the LAN into time boxes, e.g. 14:00 to 24:00 in 1-hour boxes. If the time doesn't divide evenly, the last box is shorter.
 - **No schedule:** you can also leave the times out and go [game by game](#game-by-game).

@@ -531,12 +531,17 @@ class Idea:
     name: str
     suggested_by: int
     details: Details
+    channel_id: int | None = None  # where its card was posted
+    message_id: int | None = None
 
 
 def ideas(conn: sqlite3.Connection, guild_id: int) -> list[Idea]:
     """The games saved for the server's next LAN, oldest first."""
     return [
-        Idea(r["id"], r["name"], r["suggested_by"], Details(*(r[c] for c in DETAIL_COLUMNS)))
+        Idea(
+            r["id"], r["name"], r["suggested_by"], Details(*(r[c] for c in DETAIL_COLUMNS)),
+            r["channel_id"], r["message_id"],
+        )
         for r in conn.execute("SELECT * FROM ideas WHERE guild_id = ? ORDER BY id", (guild_id,))
     ]
 
@@ -565,6 +570,10 @@ def add_idea(conn: sqlite3.Connection, guild_id: int, user_id: int, name: str, d
             (guild_id, name, normalize(name), user_id, *(getattr(details, c) for c in DETAIL_COLUMNS)),
         )
     return Idea(cur.lastrowid, name, user_id, details)
+
+
+def set_idea_message(conn: sqlite3.Connection, idea: Idea, channel_id: int, message_id: int) -> None:
+    conn.execute("UPDATE ideas SET channel_id = ?, message_id = ? WHERE id = ?", (channel_id, message_id, idea.id))
 
 
 def remove_idea(conn: sqlite3.Connection, guild_id: int, name: str, user_id: int, is_admin: bool) -> Idea:
@@ -1935,8 +1944,16 @@ def game_history(conn: sqlite3.Connection, guild_id: int, name: str, now: int) -
 def earlier_feedback(conn: sqlite3.Connection, session: Session, name: str, now: int, limit: int = 3) -> list[Play]:
     """The last times a game was played at other LANs on this server that players rated or
     wrote about, or that were cancelled. Each keeps its own feedback, since opinions change."""
-    plays = [play for _, play in _plays(conn, session.guild_id, name, now, other_than=session.id)]
-    return [p for p in plays if p.rating.count or p.notes or p.cancelled][:limit]
+    return _with_feedback(_plays(conn, session.guild_id, name, now, other_than=session.id), limit)
+
+
+def idea_feedback(conn: sqlite3.Connection, guild_id: int, name: str, now: int, limit: int = 3) -> list[Play]:
+    """Like earlier_feedback, for a game suggested while no LAN is open."""
+    return _with_feedback(_plays(conn, guild_id, name, now), limit)
+
+
+def _with_feedback(plays: list[tuple[str, Play]], limit: int) -> list[Play]:
+    return [p for _, p in plays if p.rating.count or p.notes or p.cancelled][:limit]
 
 
 def played_names(conn: sqlite3.Connection, guild_id: int, typed: str, limit: int | None = 25) -> list[str]:
