@@ -11,6 +11,7 @@ import re
 import sqlite3
 from collections.abc import Iterable
 from dataclasses import dataclass, fields, replace
+from datetime import datetime, tzinfo
 from enum import Enum
 from urllib.parse import urlsplit
 
@@ -2113,6 +2114,9 @@ class Feedback:
 
 
 DAY = 86400
+# From this hour until that one the next morning, feedback notices wait: they tag everyone.
+# Less than a day in between, so a held notice is never too late to be sent.
+NIGHT_STARTS, NIGHT_ENDS = 22, 10
 
 
 def set_summary_message(conn: sqlite3.Connection, session: Session, channel_id: int, message_id: int) -> None:
@@ -2138,6 +2142,11 @@ def due_feedback_notice(session: Session, now: int, feedback_seconds: int) -> st
     if feedback_seconds > DAY and closes - DAY <= now < closes and not session.feedback_reminded:
         return "remind"
     return None
+
+
+def is_night(now: int, timezone: tzinfo) -> bool:
+    hour = datetime.fromtimestamp(now, timezone).hour
+    return hour >= NIGHT_STARTS or hour < NIGHT_ENDS
 
 
 def awaiting_feedback(conn: sqlite3.Connection, now: int, feedback_seconds: int) -> list[int]:

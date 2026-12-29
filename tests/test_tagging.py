@@ -42,7 +42,7 @@ class Channel:
 
 
 def make_bot(monkeypatch, channel, **env):
-    config = Config.from_env({"DISCORD_TOKEN": "x", "DB_PATH": ":memory:", "STORE_LOOKUP": "false", **env})
+    config = Config.from_env({"DISCORD_TOKEN": "x", "DB_PATH": ":memory:", "STORE_LOOKUP": "false", "TZ": "Etc/GMT-4", **env})  # NOW is noon
     bot = LanBot(config, db.connect(":memory:"))
     register(bot)
 

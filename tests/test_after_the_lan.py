@@ -1,6 +1,8 @@
 import asyncio
 from dataclasses import replace
+from datetime import datetime
 from types import SimpleNamespace
+from zoneinfo import ZoneInfo
 
 import discord
 import pytest
@@ -18,7 +20,7 @@ WEEK = 7 * DAY
 
 @pytest.fixture
 def bot(monkeypatch):
-    config = Config.from_env({"DISCORD_TOKEN": "x", "DB_PATH": ":memory:", "STORE_LOOKUP": "false"})
+    config = Config.from_env({"DISCORD_TOKEN": "x", "DB_PATH": ":memory:", "STORE_LOOKUP": "false", "TZ": "Etc/GMT-4"})  # NOW is noon
     bot = LanBot(config, db.connect(":memory:"))
     register(bot)
     bot.sent, bot.edits, bot.embeds = [], [], 2
@@ -176,6 +178,30 @@ def test_notices_are_only_sent_when_they_make_sense(bot):
     assert due(session, NOW + DAY, DAY) == "close"
     assert due(replace(session, feedback_closed=True), NOW + WEEK, WEEK) is None
     assert due(replace(session, phase=service.Phase.PLAYING, ended_at=None), NOW + WEEK, WEEK) is None
+
+
+def test_notices_wait_for_the_morning(bot, monkeypatch):
+    night = NOW + 15 * 60 * MIN  # the LAN ends at 3:00
+    session, _ = lan(bot, ended=night)
+
+    def sent(when):
+        before = len(bot.sent)
+        at(monkeypatch, when)
+        asyncio.run(bot.tick())
+        return len(bot.sent) - before
+
+    for due in (night + 6 * DAY, night + WEEK):
+        assert [sent(due), sent(due + 7 * 60 * MIN - 1), sent(due + 7 * 60 * MIN)] == [0, 0, 1]
+    assert "Thank you all" in bot.sent[-1][0]
+    with pytest.raises(service.UserError):  # closed on time, even though the goodbye came later
+        service.rate_lan(bot.conn, session, 7, 4, night + WEEK, WEEK)
+
+
+@pytest.mark.parametrize("hour, night", [(0, True), (9, True), (10, False), (21, False), (22, True)])
+def test_night_follows_the_time_zone(hour, night):
+    berlin = ZoneInfo("Europe/Berlin")
+    for month in (1, 7):  # winter and summer time
+        assert service.is_night(int(datetime(2027, month, 4, hour, 30, tzinfo=berlin).timestamp()), berlin) is night
 
 
 def test_a_channel_that_cannot_be_used_gets_the_notice_later(bot, monkeypatch):

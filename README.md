@@ -199,7 +199,7 @@ This only happens with the command. If `lan_start` is set but there are no time 
 
 - **End of the LAN:** `RATING_GRACE_MINUTES` after the last game, or with `/lan end`, the bot posts a summary of all games and their ratings. It stays up to date: new ratings and notes appear there while feedback is open.
 - **Missed games:** the summary links to every game's rating message, so players can rate games they missed for `FEEDBACK_DAYS` (7 by default).
-- **Before feedback closes:** a day before, the bot reminds everyone, with links to all games. Once it has closed, a last message thanks everyone, names the best rated games and looks forward to the next LAN.
+- **Before feedback closes:** a day before, the bot reminds everyone, with links to all games. Once it has closed, a last message thanks everyone, names the best rated games and looks forward to the next LAN. Between 22:00 and 10:00 (in the time zone set with `TZ`), both messages wait until 10:00; feedback still closes on time.
 - **Feedback:** the bot posts a feedback message with 1–5 ⭐ for the whole LAN and a **Write feedback** button that opens a form of up to 1000 characters. Admins read it with `/lan feedback`. Written feedback is anonymous unless `ratings_public` is on.
 
 ### Announcements

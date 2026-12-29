@@ -728,7 +728,10 @@ class LanBot(discord.Client):
                     log.exception("Scheduler failed for LAN %r", session.name if session else session_id)
 
     async def follow_feedback(self, session: Session, now: int) -> None:
-        """After the LAN: remind players a day before feedback closes, and say goodbye once it has."""
+        """After the LAN: remind players a day before feedback closes, and say goodbye once it has.
+        At night both wait until the morning, since nothing about them is urgent."""
+        if service.is_night(now, self.config.timezone):
+            return
         notice = service.due_feedback_notice(session, now, self.feedback_seconds)
         channel = await self.channel_for(session) if notice else None
         if channel is None:
