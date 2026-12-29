@@ -27,6 +27,9 @@ TICK_SECONDS = 20
 UNREACHABLE_PAUSE_SECONDS = 600
 # How many saved ideas a new LAN takes over per scheduler round.
 IDEAS_PER_ROUND = 10
+# Announcements that follow each other this closely (e.g. "rate this game", then "vote for the
+# next one") tag everyone only once.
+TAG_PAUSE_SECONDS = 60
 # Pictures for phase changes, drawn by assets/build_banners.py.
 BANNERS = Path(__file__).parent / "banners"
 
@@ -35,7 +38,7 @@ class LanBot(discord.Client):
     def __init__(self, config: Config, conn: sqlite3.Connection) -> None:
         super().__init__(
             intents=discord.Intents.default(),
-            # The bot names players in messages; it never pings anyone.
+            # Names in messages never ping anyone. Only `tagged` allows @everyone, per message.
             allowed_mentions=discord.AllowedMentions.none(),
         )
         self.config = config
@@ -46,6 +49,7 @@ class LanBot(discord.Client):
         self._started = False
         self._tick_lock = asyncio.Lock()
         self._unreachable_until: dict[int, float] = {}  # session id -> time
+        self._tagged_at: dict[int, float] = {}  # session id -> time
         self.tree.on_error = self.on_app_command_error
         self.tree.interaction_check = self.remember_name
 
@@ -376,15 +380,40 @@ class LanBot(discord.Client):
             lengths=service.past_lengths(self.conn, session).get(service.normalize(game.name)),
         )
 
+    async def permissions_in(self, session: Session) -> discord.Permissions:
+        """What the bot may do in the LAN's channel."""
+        channel = await self.channel_for(session)
+        guild = getattr(channel, "guild", None)
+        return channel.permissions_for(guild.me) if guild else discord.Permissions.none()
+
+    # --- tagging everyone -------------------------------------------------
+
+    async def can_tag(self, session: Session) -> bool:
+        return (await self.permissions_in(session)).mention_everyone
+
+    def tagged(self, session: Session, allowed: bool, intro: str = "", **parts) -> dict:  # noqa: ANN003
+        """Message parts for an announcement, with @everyone added so that nobody misses it.
+
+        `allowed`: whether the bot has the permission; without it the tag would be dead text.
+        `intro`: text for a message that only has an embed, since phone notifications show the text.
+        """
+        now = time.time()
+        if not self.config.tag_everyone or not allowed or now - self._tagged_at.get(session.id, 0) < TAG_PAUSE_SECONDS:
+            return parts
+        self._tagged_at[session.id] = now
+        return {
+            **parts,
+            "content": f"{parts.get('content') or intro}\n@everyone",
+            "allowed_mentions": discord.AllowedMentions(everyone=True, users=False, roles=False, replied_user=False),
+        }
+
     # --- game images ------------------------------------------------------
     # A cached image is sent along as an attachment and shown with attachment://.
     # Without a cached copy, or without the Attach Files permission, the store's
     # image link is used directly.
 
     async def can_attach(self, session: Session) -> bool:
-        channel = await self.channel_for(session)
-        guild = getattr(channel, "guild", None)
-        return bool(guild and channel.permissions_for(guild.me).attach_files)
+        return (await self.permissions_in(session)).attach_files
 
     def image_ref(self, game: service.Game | service.Details, attach: bool) -> str | None:
         path = self.images.cached(game.image_url) if attach else None
@@ -706,12 +735,13 @@ class LanBot(discord.Client):
             return
         if notice == "remind":
             closes = service.feedback_closes_at(session, self.feedback_seconds)
-            await channel.send(render.feedback_reminder(session, closes), embed=self.ratings_embed(session))
+            parts = {"content": render.feedback_reminder(session, closes), "embed": self.ratings_embed(session)}
         else:
-            await channel.send(render.goodbye(
+            parts = {"content": render.goodbye(
                 session, service.played(self.conn, session), service.feedback(self.conn, session),
                 service.open_session(self.conn, session.guild_id),
-            ))
+            )}
+        await channel.send(**self.tagged(session, await self.can_tag(session), **parts))
         service.mark_feedback_notice(self.conn, session, notice)
 
     async def follow_outline(self, session: Session, now: int) -> Session:
@@ -729,15 +759,16 @@ class LanBot(discord.Client):
         if channel is None:
             return session
         attach = await self.can_attach(session)
+        can_tag = await self.can_tag(session)
         try:
             if change == "plan":
-                await channel.send(**self.enter_planning(session, attach))
+                await channel.send(**self.tagged(session, can_tag, **self.enter_planning(session, attach)))
             elif change == "start":
                 await self.start_on_time(session, channel, attach)
             elif change == "end":
                 session, summary = self.enter_ended(session, attach)
                 try:
-                    message = await channel.send(**summary)
+                    message = await channel.send(**self.tagged(session, can_tag, **summary))
                     service.set_summary_message(self.conn, session, session.channel_id, message.id)
                 finally:
                     await self.post_feedback(session)  # even if the summary couldn't be sent
@@ -818,7 +849,8 @@ class LanBot(discord.Client):
         if channel is None:
             return
         vote = next((s.vote_message_id for s in all_slots if s.vote_open), None)
-        await channel.send(render.end_reminder(session, slot, service.get_game(self.conn, slot.game_id), vote))
+        text = render.end_reminder(session, slot, service.get_game(self.conn, slot.game_id), vote)
+        await channel.send(**self.tagged(session, await self.can_tag(session), content=text))
         service.mark_reminded(self.conn, slot)
 
     async def start_on_time(self, session: Session, channel: discord.abc.Messageable, attach: bool) -> None:
@@ -834,7 +866,7 @@ class LanBot(discord.Client):
                     "Fix it, then run `/lan start`."
                 )
             return
-        await channel.send(**message)
+        await channel.send(**self.tagged(session, await self.can_tag(session), **message))
 
     async def run_session(self, session: Session, now: int) -> None:
         service.add_next_box(self.conn, session, now, self.default_slot_minutes(session))
@@ -847,6 +879,7 @@ class LanBot(discord.Client):
         channel = await self.channel_for(session)
         if channel is None:
             return
+        can_tag = await self.can_tag(session)
         numbers = {s.id: i for i, s in enumerate(all_slots, start=1)}
 
         def times(boxes: list[Slot]) -> list[tuple[int, int, int]]:
@@ -887,7 +920,9 @@ class LanBot(discord.Client):
                     )
                 if first:
                     text = f"🎉 Welcome to **{session.name}**!\n{text}"
-                await channel.send(text, **self.start_message(winner, attach, first))
+                await channel.send(
+                    **self.tagged(session, can_tag, content=text, **self.start_message(winner, attach, first))
+                )
                 if times(before) != times(service.slots(self.conn, session)):
                     return  # the schedule changed: plan the rest from the new times next round
             elif action.kind == "open_vote":
@@ -896,12 +931,18 @@ class LanBot(discord.Client):
                     number, slot, options, {}, service.past_ratings(self.conn, session), past_lengths=lengths,
                     open_mode=session.open_mode, by_hand=session.game_by_game,
                 )
-                kwargs = {"embed": embed} if view is None else {"embed": embed, "view": view}
+                if view is None:  # no games to vote on
+                    kwargs = {"embed": embed}
+                else:
+                    kwargs = self.tagged(session, can_tag, "🗳️ Which game is next?", embed=embed, view=view)
                 message = await channel.send(**kwargs)
                 service.set_vote_message(self.conn, slot, message.id)
                 if service.candidates(self.conn, session) != options:  # suggested while it was being posted
                     await self.refresh_open_votes(session)
             elif action.kind == "rate" and slot.game_id is not None:
                 embed, view = self.render_rating(session, slot)
-                message = await channel.send(embed=embed, view=view)
+                name = render.esc(service.get_game(self.conn, slot.game_id).name)
+                message = await channel.send(
+                    **self.tagged(session, can_tag, f"⭐ How was **{name}**?", embed=embed, view=view)
+                )
                 service.set_rating_message(self.conn, slot, message.id)

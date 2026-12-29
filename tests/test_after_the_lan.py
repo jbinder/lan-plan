@@ -114,7 +114,7 @@ def test_both_ways_to_end_a_lan_remember_their_messages(bot, monkeypatch):
 
     rights = SimpleNamespace(manage_guild=True)
     interaction = SimpleNamespace(
-        guild_id=1, channel_id=20, permissions=rights, app_permissions=SimpleNamespace(attach_files=False),
+        guild_id=1, channel_id=20, permissions=rights, app_permissions=SimpleNamespace(attach_files=False, mention_everyone=False),
         user=SimpleNamespace(id=7, roles=[], guild_permissions=rights), response=SimpleNamespace(send_message=answer),
     )
     asyncio.run(bot.tree.get_command("lan").get_command("end").callback(interaction))

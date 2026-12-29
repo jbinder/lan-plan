@@ -23,7 +23,7 @@ The image is about 60 MB and the bot uses around 35–50 MB of RAM.
 
 To try LAN.plan without hosting it, add the hosted test instance to your server:
 
-**[Add LAN.plan to your server](https://discord.com/oauth2/authorize?client_id=1584229217309032594&scope=bot+applications.commands&permissions=117760)**
+**[Add LAN.plan to your server](https://discord.com/oauth2/authorize?client_id=1584229217309032594&scope=bot+applications.commands&permissions=248832)**
 
 Then run `/lan create` in the channel where the bot should post.
 
@@ -41,13 +41,13 @@ You only need Docker with Compose.
    - **Bot → Privileged Gateway Intents:** leave them all off; the bot doesn't need them.
    - **Optional, under General Information:** an app icon (`assets/logo-512.png`), a description and tags. Upload the icon under **Bot → Icon** as well.
 2. **Keep it private (optional).** To make sure only you can add the bot to servers, set **Installation → Install Link** to **None** first, then turn off **Bot → Public Bot**. Discord refuses the second step while an install link is set. A new application isn't listed anywhere either way.
-3. **Invite the bot to your server.** Under **OAuth2 → URL Generator**, tick the scopes **bot** and **applications.commands**, and the bot permissions **View Channels**, **Send Messages**, **Embed Links**, **Attach Files** and **Read Message History**. Open the generated URL, pick your server and click **Authorize**. Or use this link with your **General Information → Application ID**:
+3. **Invite the bot to your server.** Under **OAuth2 → URL Generator**, tick the scopes **bot** and **applications.commands**, and the bot permissions **View Channels**, **Send Messages**, **Embed Links**, **Attach Files**, **Read Message History** and **Mention Everyone**. Open the generated URL, pick your server and click **Authorize**. Or use this link with your **General Information → Application ID**:
 
    ```
-   https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=117760
+   https://discord.com/oauth2/authorize?client_id=YOUR_APPLICATION_ID&scope=bot+applications.commands&permissions=248832
    ```
 
-   **Attach Files** lets the bot post game images from its own cache; without it, cards show the images from the stores' servers instead, and phase changes come without a banner. Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
+   **Attach Files** lets the bot post game images from its own cache; without it, cards show the images from the stores' servers instead, and phase changes come without a banner. **Mention Everyone** lets it tag @everyone in [announcements](#announcements); without it, they come without the tag. Only servers where you have **Manage Server** are offered. This works while the bot is private too, because you own it.
 4. **Configure it:**
 
    ```sh
@@ -97,6 +97,7 @@ Everything is optional. See `.env.example` for the full list.
 | `POOL_SIZE` | `20` | Most games in the pool (max 25). [Open mode](#open-mode) doesn't use it. |
 | `VOTE_LEAD_MINUTES` | `30` | How many minutes before a time box ends the vote for the next one opens. The playing phase also starts this early, so the first vote is open before the LAN begins. |
 | `END_REMINDER_MINUTES` | `5` | How many minutes before a time box ends the bot reminds everyone. `0` turns it off. |
+| `TAG_EVERYONE` | `true` | Tag @everyone in [announcements](#announcements), in servers where the bot has the **Mention Everyone** permission. |
 | `FEEDBACK_DAYS` | `7` | How long after the LAN ends players can still give feedback and rate games they missed. |
 | `RATING_GRACE_MINUTES` | `30` | With an outline, how long ratings stay open after the last game before the LAN ends on its own. |
 | `RATINGS_PUBLIC` | `false` | The default for new LANs: show who gave which rating. You can change it per LAN. |
@@ -189,7 +190,7 @@ This only happens with the command. If `lan_start` is set but there are no time 
 - **Notes:** ✍️ **Add a note** under the rating opens a form for up to 200 characters, e.g. "more fun in teams". Everyone can see the notes: under the rating, on the game's card when it's suggested at a later LAN, and in `/game history`. They're shown without names unless `ratings_public` is on, in which case the rating message names the writers. Each player has one note per game and can change or empty it until feedback closes.
 - **Game history:** `/game history game:…` lists every time a game was played on this server, at this and earlier LANs, with the date, how long it took, its rating and what players said about the length. It works without an open LAN too. The duration is that of the time box, so if a game runs long, extend its box with `/slot edit` while you play, or use `/slot stop` when you've finished (only [game by game](#game-by-game)).
 - **All games:** `/games` lists every game played on this server, best rated first, with how often and how long it was played, the notes and why games were cancelled. `/games show:suggested` lists every game ever suggested instead, played or not, with its votes, rating and link. Only you see it, unless you add `for_everyone:True`.
-- **Ratings:** the rating message shows who has rated, so you can see whether you did, but not who gave how many stars. With `ratings_public` on, it shows each player's stars too. Names never ping anyone. Each rating can be changed until feedback closes. `/ratings` shows all games played so far; `/myvotes` shows your pick in the open live vote and the games you haven't rated yet, with links.
+- **Ratings:** the rating message shows who has rated, so you can see whether you did, but not who gave how many stars. With `ratings_public` on, it shows each player's stars too. Names never ping anyone (only [announcements](#announcements) tag @everyone). Each rating can be changed until feedback closes. `/ratings` shows all games played so far; `/myvotes` shows your pick in the open live vote and the games you haven't rated yet, with links.
 - **When a game runs long or ends early:** `/slot edit` changes the end of the running box, and the later boxes shift with it. `/slot next` finishes the running game early: the rating and the next vote come right away, and the next game starts `VOTE_LEAD_MINUTES` later. Either way, the time the game really took is what later LANs learn. They learn only from boxes that were fitted to a game's length or changed while it ran, since an untouched default box says nothing about the game, and not from boxes cut short by the LAN's end or by ending the LAN early.
 - **When a game doesn't work:** `/slot cancel [reason:…] [play_again:True]` stops the running game, for example because of technical problems. The bot posts that it was cancelled, with a **What went wrong?** button where everyone can answer in up to 200 characters. The answers are shown to everyone, without names unless `ratings_public` is on, and appear on the game's card when it's suggested at a later LAN and in `/game history`. A cancelled game isn't rated, doesn't count for learned lengths, and is out of the votes for this LAN unless `play_again` is on. The next vote opens right away; with a schedule, the next game starts at most `VOTE_LEAD_MINUTES` later. To remove a time box that hasn't started, use `/slot remove`.
 - **Restarts are fine:** the bot keeps its state in the database and catches up on any time boxes it missed.
@@ -200,6 +201,18 @@ This only happens with the command. If `lan_start` is set but there are no time 
 - **Missed games:** the summary links to every game's rating message, so players can rate games they missed for `FEEDBACK_DAYS` (7 by default).
 - **Before feedback closes:** a day before, the bot reminds everyone, with links to all games. Once it has closed, a last message thanks everyone, names the best rated games and looks forward to the next LAN.
 - **Feedback:** the bot posts a feedback message with 1–5 ⭐ for the whole LAN and a **Write feedback** button that opens a form of up to 1000 characters. Admins read it with `/lan feedback`. Written feedback is anonymous unless `ratings_public` is on.
+
+### Announcements
+
+The bot tags @everyone, so that nobody misses it, when:
+
+- a LAN opens for suggestions, moves to planning, starts or ends,
+- a vote opens or is repeated, and a game starts, is about to end, can be rated or was cancelled,
+- feedback closes in a day, and once it has closed.
+
+Messages less than a minute apart tag only once, for example a rating followed by the next vote. Suggested games, changes by admins and replies only you see never tag anyone.
+
+The bot needs the **Mention Everyone** permission for this. If you invited it without, turn it on for the bot's role under **Server Settings → Roles**, or only for the LAN's channel in the channel's permissions. To stop the tags in one server, take the permission away; to stop them everywhere, set `TAG_EVERYONE=false`.
 
 ### Across LANs and servers
 

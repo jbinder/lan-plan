@@ -56,6 +56,10 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         """Whether replies here can carry files; the command may be used outside the LAN's channel."""
         return interaction.app_permissions.attach_files
 
+    def announcement(interaction: discord.Interaction, session: service.Session, **parts) -> dict:  # noqa: ANN003
+        """Parts of a public reply that tags everyone."""
+        return bot.tagged(session, interaction.app_permissions.mention_everyone, **parts)
+
     async def post(session: service.Session, **kwargs) -> discord.Message:  # noqa: ANN003
         channel = await bot.channel_for(session)
         if channel is None:
@@ -152,14 +156,15 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         if service.slots(conn, session):
             embeds.append(bot.schedule_embed(session))
         saved = len(service.ideas(conn, session.guild_id))
-        await interaction.response.send_message(
-            f"🖥️ **{session.name}** is open for suggestions in <#{session.channel_id}>!\n"
+        await interaction.response.send_message(**announcement(
+            interaction, session,
+            content=f"🖥️ **{session.name}** is open for suggestions in <#{session.channel_id}>!\n"
             "Suggest a game with `/suggest`, then vote with 👍 / 👎 under each one. "
             f"⛔ vetoes a game; everyone has {config.veto_limit} vetoes."
             + ("\n🔓 Open mode: you can also suggest games later, even while playing." if open_mode else "")
             + (f"\n💡 Games saved since the last LAN follow now: {saved}." if saved else ""),
             **bot.with_banner("suggest", may_attach(interaction), *embeds),
-        )
+        ))
         await bot.tick()
 
     @lan.command(name="edit", description="Change the current LAN: name, times, time boxes, rating visibility or open mode")
@@ -219,21 +224,23 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
     @lan.command(name="plan", description="Close suggestions now and fill the game pool from the votes")
     async def lan_plan_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        await interaction.response.send_message(**bot.enter_planning(session_of(interaction), may_attach(interaction)))
+        session = session_of(interaction)
+        parts = bot.enter_planning(session, may_attach(interaction))
+        await interaction.response.send_message(**announcement(interaction, session, **parts))
 
     @lan.command(name="start", description="Start playing now; without time boxes, one is added per game and the end stays open")
     async def lan_start_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
-        await interaction.response.send_message(
-            **bot.enter_playing(session_of(interaction), may_attach(interaction), game_by_game=True)
-        )
+        session = session_of(interaction)
+        parts = bot.enter_playing(session, may_attach(interaction), game_by_game=True)
+        await interaction.response.send_message(**announcement(interaction, session, **parts))
         await bot.tick()
 
     @lan.command(name="end", description="End the LAN now and post the ratings summary")
     async def lan_end_now(interaction: discord.Interaction) -> None:
         require_admin(interaction)
         session, summary = bot.enter_ended(session_of(interaction), may_attach(interaction))
-        posted = await interaction.response.send_message(**summary)
+        posted = await interaction.response.send_message(**announcement(interaction, session, **summary))
         service.set_summary_message(conn, session, interaction.channel_id, posted.message_id)
         await bot.post_feedback(session)
 
@@ -746,7 +753,9 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         )
         embed, view = bot.render_cancelled(session, cancelled)
         try:
-            await post(session, embed=embed, view=view)
+            await post(session, **bot.tagged(
+                session, await bot.can_tag(session), "🛑 The game was cancelled. What went wrong?", embed=embed, view=view
+            ))
         finally:  # the game is cancelled either way, so the votes go on
             await bot.refresh_open_votes(session)
             await bot.tick()
@@ -771,10 +780,11 @@ def register(bot) -> None:  # noqa: ANN001 - LanBot, imported lazily to avoid a 
         require_admin(interaction)
         session = session_of(interaction)
         game = service.reopen_vote(conn, session, int(time.time()))
-        await interaction.response.send_message(
-            f"🔁 **{render.esc(game.name)}** doesn't start yet: we vote again. Everyone, please vote below; "
-            "an admin then starts the game with `/slot start`."
-        )
+        await interaction.response.send_message(**announcement(
+            interaction, session,
+            content=f"🔁 **{render.esc(game.name)}** doesn't start yet: we vote again. Everyone, please vote below; "
+            "an admin then starts the game with `/slot start`.",
+        ))
         await bot.tick()
 
     @slot.command(name="list", description="Show the schedule")

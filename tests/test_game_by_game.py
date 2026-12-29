@@ -245,7 +245,7 @@ def test_lan_start_command_starts_without_time_boxes(bot, sent, monkeypatch):
 
     user = SimpleNamespace(id=7, guild_permissions=SimpleNamespace(manage_guild=True), roles=[])
     interaction = SimpleNamespace(
-        guild_id=1, user=user, app_permissions=SimpleNamespace(attach_files=False),
+        guild_id=1, user=user, app_permissions=SimpleNamespace(attach_files=False, mention_everyone=False),
         response=SimpleNamespace(send_message=reply),
     )
     asyncio.run(bot.tree.get_command("lan").get_command("start").callback(interaction))

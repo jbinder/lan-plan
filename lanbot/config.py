@@ -52,6 +52,7 @@ class Config:
     guild_id: int | None
     store_lookup: bool = True
     end_reminder_minutes: int = 5
+    tag_everyone: bool = True
 
     @classmethod
     def from_env(cls, env: dict[str, str] | None = None) -> Config:
@@ -81,4 +82,5 @@ class Config:
             guild_id=_int(env, "GUILD_ID", 0) or None,
             store_lookup=_bool(env, "STORE_LOOKUP", True),
             end_reminder_minutes=_int(env, "END_REMINDER_MINUTES", 5),
+            tag_everyone=_bool(env, "TAG_EVERYONE", True),
         )
